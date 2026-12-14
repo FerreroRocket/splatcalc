@@ -46,12 +46,18 @@ largest `dot(dirs[d], view_forward)`.
 3. `Σ = R S Sᵀ Rᵀ`. `cov_scale = max|Σᵢⱼ| / 32767` over all splats.
 4. Fails if the file would exceed 2.0 MB (2,097,152 bytes).
 
-Size: `40 + 12D + 24N + 2DN` bytes. At the defaults (N = 8000, D = 48) that is
-960,616 bytes.
+Size: `40 + 12D + 24N + 2DN` bytes. At the defaults (N = 8000, D = 26) that is
+608,352 bytes.
 
 ## Reference renderer
 
-`tools/splatlib.py:render` is the specification for the C renderer: an orbit
-pinhole camera, EWA projection with 0.3 px² dilation, a 3σ radius, front-to-back
-alpha blending, and early termination at T < 0.02. The output goes through
-RGB565. See its docstring for the exact steps.
+`tools/splatlib.py` has two renderers.
+
+- `render()` is the ideal float renderer, used for the ORIGINAL comparison renders.
+- `project_device()` + `raster_device()` is the bit-level specification of
+  `src/render.c`, and the golden images come from it. It takes the nearest stored
+  order and refines it with a stable insertion sort on a u16 view-depth key. Each
+  table entry is 16 bytes (12.4 fixed-point centre, bfloat16 conic, u8 radius).
+  The Gaussian falloff comes from a 256-entry u8 exp LUT, and transmittance is u8.
+  The strip holds the running *average* colour in RGB565, which is scaled by
+  coverage at the end. See the comment block above `project_device()`.

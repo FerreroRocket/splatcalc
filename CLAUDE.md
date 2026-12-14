@@ -33,7 +33,8 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 
 ## Layout
 
-- `src/`: C sources (core, strip renderer, font, platform backends, budget).
+- `src/`: C sources: core, strip renderer, font, platform backends, budget, and `render.c`
+  (the splat renderer, which follows `tools/splatlib.py` exactly; `exp_lut.h` is generated).
 - `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
   reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
   `make_test_scene.py` and `make_golden.py`.
@@ -47,7 +48,9 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 - `make`: device build, giving `build/device/splatcalc.nwa`.
 - `make check`: link against the EADK symbols through `nwlink nwa-bin`, which catches unresolved calls.
 - `make desktop`: native build, which runs and writes `out/frame.ppm`.
-- `make test`: desktop build, then compare against `tests/golden/`.
+- `make test`: desktop build. Checks `hello.ppm` byte for byte, then
+  `tools/check_render.py` renders all poses in C and needs >= 38 dB against `tests/golden/`.
+- `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
 - `make run`: install on a USB-connected calculator through `nwlink install-nwa`.
 - `make headers`: compile headers not yet used by any .c file on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds

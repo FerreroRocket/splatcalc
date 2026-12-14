@@ -13,6 +13,11 @@ NWLINK     = npx --yes -- nwlink@0.0.19
 CC_DEVICE  = arm-none-eabi-gcc
 SIZE       = arm-none-eabi-size
 CC_DESKTOP ?= cc
+PYTHON ?= python3
+# numpy unpacked locally (no pip on this machine) is used when present.
+ifneq ($(wildcard .pydeps/numpy),)
+export PYTHONPATH := $(CURDIR)/.pydeps
+endif
 
 APP        = splatcalc
 DEV_DIR    = build/device
@@ -22,7 +27,7 @@ DESK_BIN   = $(DESK_DIR)/$(APP)_desktop
 FRAME      = out/frame.ppm
 GOLDEN     = tests/golden/hello.ppm
 
-CORE_SRC    = src/app.c src/strip.c src/font.c
+CORE_SRC    = src/app.c src/strip.c src/font.c src/render.c
 DEVICE_SRC  = $(CORE_SRC) src/platform_eadk.c
 DESKTOP_SRC = $(CORE_SRC) src/platform_desktop.c
 
@@ -33,7 +38,7 @@ EADK_CFLAGS  = $(eval EADK_CFLAGS  := $$(shell $(NWLINK) eadk-cflags-device))$(E
 EADK_LDFLAGS = $(eval EADK_LDFLAGS := $$(shell $(NWLINK) eadk-ldflags-device))$(EADK_LDFLAGS)
 
 # ---- Device -----------------------------------------------------------------
-DEV_CFLAGS  = -std=c11 $(EADK_CFLAGS) -O2 -ggdb $(WARN) -MMD -MP
+DEV_CFLAGS  = -std=c11 $(EADK_CFLAGS) -O2 -ggdb $(WARN) -MMD -MP -fno-math-errno
 DEV_CFLAGS += -fdata-sections -ffunction-sections
 DEV_CFLAGS += -flto -fno-fat-lto-objects -fwhole-program -fvisibility=internal
 DEV_LDFLAGS  = $(EADK_LDFLAGS) --specs=nano.specs
@@ -47,7 +52,7 @@ all: $(NWA)
 
 $(NWA): $(DEV_OBJ) $(DEV_DIR)/icon.o
 	@echo "LD      $@"
-	$(Q)$(CC_DEVICE) $(DEV_CFLAGS) $(DEV_LDFLAGS) $^ -o $@
+	$(Q)$(CC_DEVICE) $(DEV_CFLAGS) $(DEV_LDFLAGS) $^ -lm -o $@
 	$(Q)limit=$$(( $$(echo BUDGET_STATIC_LIMIT | $(CC_DEVICE) -E -P -include src/budget.h - | tail -n 1) )); \
 	used=$$($(SIZE) -A $@ | awk '$$1 ~ /^\.(data|bss)/ { s += $$2 } END { print s + 0 }'); \
 	echo "RAM     static .data+.bss = $$used / $$limit bytes"; \
@@ -90,11 +95,12 @@ desktop: $(DESK_BIN)
 $(DESK_BIN): $(DESKTOP_SRC) $(wildcard src/*.h)
 	@echo "CC      $@"
 	$(Q)mkdir -p $(DESK_DIR)
-	$(Q)$(CC_DESKTOP) $(DESK_CFLAGS) $(DESKTOP_SRC) -o $@
+	$(Q)$(CC_DESKTOP) $(DESK_CFLAGS) $(DESKTOP_SRC) -lm -o $@
 
 .PHONY: test
 test: desktop headers
 	$(Q)cmp $(FRAME) $(GOLDEN) && echo "PASS    $(FRAME) matches $(GOLDEN)"
+	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN)
 
 # Overwrite the golden image with the current desktop output. Look at it first.
 .PHONY: golden
@@ -111,11 +117,6 @@ headers:
 	@echo "HEADERS ok"
 
 # ---- Python tools (stage 2) ---------------------------------------------------
-PYTHON ?= python3
-# numpy unpacked locally (no pip on this machine) is used when present.
-ifneq ($(wildcard .pydeps/numpy),)
-export PYTHONPATH := $(CURDIR)/.pydeps
-endif
 SCENE_PLY = assets/test_scene.ply
 SCENE_BIN = assets/scene.bin
 

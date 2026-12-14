@@ -19,13 +19,19 @@
 #define STRIP_H      40
 #define STRIP_COUNT  (SCREEN_H / STRIP_H)
 
-/* ---- Budget table (bytes) ------------------------------------------- */
-/* name                    size                      owner               */
-#define BUDGET_STRIP_BUF   (SCREEN_W * STRIP_H * 2)  /* strip.c: RGB565 strip, 25600 */
-#define BUDGET_MISC        (2 * 1024)                /* small statics, libc, app state */
-#define BUDGET_STACK       (16 * 1024)               /* reserve for the call stack     */
+/* Renderer limits. */
+#define RENDER_TABLE_MAX   5000 /* visible splats per frame; the rest are dropped */
+#define RENDER_ENTRY_BYTES 16
 
-#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_MISC)
+/* ---- Budget table (bytes) ------------------------------------------- */
+/* name                    size                                 owner                          */
+#define BUDGET_STRIP_BUF   (SCREEN_W * STRIP_H * 2)             /* strip.c: RGB565 strip, 25600 */
+#define BUDGET_SPLAT_TABLE (RENDER_TABLE_MAX * RENDER_ENTRY_BYTES) /* render.c: visible table, 80000 */
+#define BUDGET_TRANSMIT    (SCREEN_W * STRIP_H)                 /* render.c: u8 T per strip px, 12800 */
+#define BUDGET_MISC        (2 * 1024)                           /* small statics, libc, app state */
+#define BUDGET_STACK       (16 * 1024)                          /* reserve for the call stack     */
+
+#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_SPLAT_TABLE + BUDGET_TRANSMIT + BUDGET_MISC)
 #define BUDGET_TOTAL        (BUDGET_STATIC_TOTAL + BUDGET_STACK)
 
 #define BUDGET_LIMIT        (140 * 1024)

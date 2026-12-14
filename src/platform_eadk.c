@@ -20,6 +20,10 @@ uint32_t platform_millis(void) {
   return (uint32_t)eadk_timing_millis();
 }
 
+uint32_t platform_micros(void) {
+  return (uint32_t)eadk_timing_millis() * 1000u;
+}
+
 bool platform_exit_requested(void) {
   return eadk_keyboard_key_down(eadk_keyboard_scan(), eadk_key_back);
 }

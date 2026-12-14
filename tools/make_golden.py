@@ -41,15 +41,16 @@ def main():
 
     print(f"scene {args.scene}: {scene['count']} splats, {scene['num_dirs']} dirs, "
           f"{Path(args.scene).stat().st_size} bytes")
-    print(f"{'pose':<10} {'dir':>4} {'PSNR dB':>8}")
+    print(f"{'pose':<10} {'dir':>4} {'PSNR dB':>8} {'visible':>8} {'dropped':>8} {'moves':>7}")
     results = []
     for r, pose in enumerate(poses):
-        q, k = render_quantised(scene, pose, cams)
+        st = {}
+        q, k = render_quantised(scene, pose, cams, st)
         ref = render_original(act, pose, cams, scene["bbox_min"], scene["bbox_max"])
         write_png(out / f"{pose['name']}.png", q)
         p = psnr(q, ref)
         results.append(p)
-        print(f"{pose['name']:<10} {k:>4} {p:>8.2f}")
+        print(f"{pose['name']:<10} {k:>4} {p:>8.2f} {st['visible']:>8} {st['dropped']:>8} {st['moves']:>7}")
 
         diff = np.clip(np.abs(q.astype(int) - ref.astype(int)) * 4, 0, 255).astype(np.uint8)
         y = LABEL + r * (H + LABEL + GAP) + LABEL

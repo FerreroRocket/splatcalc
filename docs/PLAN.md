@@ -16,7 +16,7 @@ output, and a commit. See `CLAUDE.md`.
 - A numpy reference renderer that previews the quantised data and produces the
   golden images.
 
-## 3. C renderer on desktop matching golden images
+## 3. C renderer on desktop matching golden images (done)
 - Platform-agnostic C splat rasteriser running through the strip renderer.
 - The desktop build matches the numpy goldens within a stated tolerance.
 

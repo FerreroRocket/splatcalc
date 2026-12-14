@@ -2,7 +2,7 @@
 """Convert a 3DGS .ply into SplatCalc's scene.bin (see docs/FORMAT.md).
 
 Usage: python3 tools/convert.py input.ply [-o assets/scene.bin]
-                                [--max-splats 8000] [--dirs 48]
+                                [--max-splats 8000] [--dirs 26]
 """
 import argparse
 import struct
@@ -25,7 +25,7 @@ def main():
     ap.add_argument("input")
     ap.add_argument("-o", "--output", default="assets/scene.bin")
     ap.add_argument("--max-splats", type=int, default=8000)
-    ap.add_argument("--dirs", type=int, default=48)
+    ap.add_argument("--dirs", type=int, default=26)
     args = ap.parse_args()
     if not 1 <= args.max_splats <= 65535:
         sys.exit("error: --max-splats must be 1..65535 (indices are u16)")

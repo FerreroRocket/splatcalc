@@ -24,6 +24,10 @@ void platform_frame_end(void);
  * output stays deterministic. */
 uint32_t platform_millis(void);
 
+/* Microseconds, for profiling only (never drawn). The device only has a ms
+ * timer, so its value moves in steps of 1000. */
+uint32_t platform_micros(void);
+
 /* True when the user asked to quit (Back key on the device). The desktop
  * backend returns true after one frame. */
 bool platform_exit_requested(void);
