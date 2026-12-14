@@ -64,19 +64,13 @@ all: $(TARGET_NWA)
 
 # Linked .data + .bss plus the stack reserve must fit the RAM limit. Since the
 # viewer calls the renderer, this counts every static buffer actually linked.
-# -g0 at link: the RAM-code section is flagged as data ("aw", see raster.c),
-# and the assembler warns about line info there. The .nwa carries none anyway.
 $(NWA): $(DEV_OBJ) $(DEV_DIR)/icon.o
 	@echo "LD      $@"
-	$(Q)$(CC_DEVICE) $(DEV_CFLAGS) $(DEV_LDFLAGS) $^ -lm -g0 -o $@
+	$(Q)$(CC_DEVICE) $(DEV_CFLAGS) $(DEV_LDFLAGS) $^ -lm -o $@
 	$(Q)limit=$(call budget,BUDGET_LIMIT); stack=$(call budget,BUDGET_STACK); \
 	used=$$($(SIZE) -A $@ | awk '$$1 ~ /^\.(data|bss)/ { s += $$2 } END { print s + 0 }'); \
 	echo "RAM     .data+.bss $$used + stack $$stack = $$((used + stack)) / $$limit bytes"; \
 	if [ $$((used + stack)) -gt "$$limit" ]; then echo "error: RAM over budget (src/budget.h)"; rm -f $@; exit 1; fi
-	$(Q)ramcode=$(call budget,BUDGET_RAM_CODE); \
-	got=$$($(NM) -S $@ | awk '$$4 == "raster_blocks_ram" { print strtonum("0x" $$2) }'); \
-	echo "RAMCODE raster_blocks_ram $${got:-0} / $$ramcode bytes"; \
-	if [ "$${got:-0}" -gt "$$ramcode" ]; then echo "error: raster_blocks_ram over BUDGET_RAM_CODE"; rm -f $@; exit 1; fi
 
 # Link once with the scene as external data (as the installer does) and
 # report where it lands. The renderer reads it with memcpy, so any alignment

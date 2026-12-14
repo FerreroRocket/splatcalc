@@ -17,7 +17,7 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
    buffer must also `static_assert` that its `sizeof` matches its budget entry.
    `make` also checks the linked `.data + .bss` against the same limit.
 3. **No full framebuffer, ever.** 320x240x2 = 150 KB does not fit. All drawing
-   goes through the strip renderer (320x40 strips, `src/strip.c`), and each
+   goes through the strip renderer (320x20 strips, one u32 per pixel, `src/strip.c`), and each
    strip is pushed with `eadk_display_push_rect`. Do not draw text or shapes
    straight to the screen with EADK calls; draw them into the strip.
    *Exception:* status UI (stats overlays, bench tables, error screens) may use
@@ -40,9 +40,11 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 
 - `src/`: C sources: core, strip renderer, font, platform backends, budget, `viewer.c`
   (the device UI), `render.c` (projection, sort and frame, which follow `tools/splatlib.py`
-  exactly), `raster.c` + `raster_skip.inc` (the raster variants, which can be switched at
+  exactly), `raster.c` (the raster variants, which can be switched at
   runtime; `raster_base` is the reference, and the others must pass `make test`),
   `microbench.c`, and `exp_lut.h` (generated: EXP_LUT, EXP_CUT, RECIP).
+  Device RAM behaves uncached (~28 ns per access): the packed inner loops are held to one
+  load and one store per pixel, with no tables (check with arm-none-eabi-objdump).
 - `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
   reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
   `make_test_scene.py` and `make_golden.py`.
@@ -63,9 +65,7 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
   scene buffer) and needs >= 38 dB against `tests/golden/`. It also prints the raster
   diagnostics.
 - `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
-- Code in RAM: `raster_blocks_ram` lives in `.data` (nwlink's linker script copies only
-  `.data` / `.data.*`). It must not call anything: a BL from RAM cannot reach flash, so the
-  link fails with "relocation truncated". Its size is checked against `BUDGET_RAM_CODE`.
+- Code in RAM is not possible: executing from RAM faults on the device (stage 6).
 - `make run`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
 - `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds

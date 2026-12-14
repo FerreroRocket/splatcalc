@@ -3,8 +3,11 @@
 #include "budget.h"
 #include "platform.h"
 
-static uint16_t strip_buf[SCREEN_W * STRIP_H];
-static_assert(sizeof(strip_buf) == BUDGET_STRIP_BUF, "strip_buf must match budget.h");
+static uint32_t strip_words[SCREEN_W * STRIP_H];
+static_assert(sizeof(strip_words) == BUDGET_STRIP_BUF, "strip buffer must match budget.h");
+static_assert(sizeof(strip_words) == STRIP_BUF_BYTES, "strip buffer size");
+/* The RGB565 view the callback leaves behind (first half of the buffer). */
+#define strip_buf ((uint16_t *)strip_words)
 
 /* Expands a (SCREEN_W/2) x (STRIP_H/2) image at the start of strip_buf into
  * SCREEN_W x STRIP_H, in place. It walks backwards: each source pixel s is
@@ -26,7 +29,7 @@ uint32_t strip_render_frame(strip_draw_fn draw, void *ctx, int scale) {
   uint32_t push_ticks = 0;
   platform_frame_begin();
   for (int s = 0; s < STRIP_COUNT; s++) {
-    draw(strip_buf, s * rows, rows, ctx);
+    draw(strip_words, s * rows, rows, ctx);
     uint32_t t0 = platform_ticks();
     if (scale == 2) upscale2x();
     platform_push_strip(s * STRIP_H, STRIP_H, strip_buf);
@@ -36,10 +39,10 @@ uint32_t strip_render_frame(strip_draw_fn draw, void *ctx, int scale) {
   return push_ticks;
 }
 
-const uint16_t *strip_buffer(void) {
-  return strip_buf;
+const void *strip_buffer(void) {
+  return strip_words;
 }
 
-uint16_t *strip_scratch(void) {
-  return strip_buf;
+uint32_t *strip_scratch(void) {
+  return strip_words;
 }

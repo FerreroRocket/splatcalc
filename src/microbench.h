@@ -1,4 +1,4 @@
-/* Microbenchmarks (stage 6). Results in tenths of a nanosecond per iteration. */
+/* Microbenchmarks. Results in tenths of a nanosecond per iteration. */
 #ifndef SPLATCALC_MICROBENCH_H
 #define SPLATCALC_MICROBENCH_H
 
@@ -6,10 +6,14 @@
 #include <stdint.h>
 
 typedef struct {
-  uint32_t alu;    /* (a) pure ALU loop, no memory: code fetch + core */
-  uint32_t strip;  /* (b) read-modify-write sweep over the strip buffer (u16) */
-  uint32_t stack;  /* (c) the same on a 1 KB buffer on the stack */
-  uint32_t flash;  /* (d) 32-bit word reads over 64 KB of the scene (flash) */
+  uint32_t alu;       /* pure ALU loop (LCG), no memory: code fetch + core */
+  uint32_t strip16;   /* u16 read-modify-write over the 25.6 KB strip buffer, per access */
+  uint32_t strip32;   /* u32 read-modify-write over the same buffer, per access */
+  uint32_t stack;     /* u16 read-modify-write over 1 KB on the stack */
+  uint32_t flash;     /* aligned 32-bit reads over 64 KB of the scene */
+  uint32_t lut_ram;   /* LCG + one byte from a 256-B table in RAM */
+  uint32_t lut_flash; /* LCG + one byte from a 256-B table in flash (EXP_LUT) */
+  uint32_t udiv;      /* LCG + one UDIV */
 } microbench_t;
 
 /* Clobbers the strip buffer. */

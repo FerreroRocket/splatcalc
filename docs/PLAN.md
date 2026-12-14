@@ -44,7 +44,7 @@ output, and a commit. See `CLAUDE.md`.
 - The bench shows raster diagnostics: overlaps, bbox px, contributions,
   terminated px, ns/px, bbox area, and buffer addresses.
 
-## 6. Raster performance (built, awaiting device bench)
+## 6. Raster performance (done)
 - Raster variants can be switched at runtime (Var key), and the bench measures
   them all in one run: base, cutoff, spans, fixed, skip and blocks, plus
   blocks-ram on request. See the README.
@@ -60,3 +60,17 @@ output, and a commit. See `CLAUDE.md`.
 - Next: per-strip binning (projection appends each splat to the strips it
   touches) and fixed-point projection, then decide based on the device bench.
 - Baseline frame time is 9-10ms, for an empty scene
+
+## 7. Memory accesses per pixel (built, awaiting device bench)
+- Device microbenchmarks (stage 6): RAM ~28 ns per RMW (the same for 1 KB and
+  25 KB, so it behaves uncached), flash ~54 ns, ALU ~7 ns per iteration.
+  RAM code faults, so it was removed. skip and blocks were removed too: their
+  checks cost more reads than they save.
+- One 25.6 KB strip buffer of u32 (320x20); tbuf is gone. The visible table
+  grows to 4960.
+- packed-a and packed-b: T + R8G8B8 in one word, and exp as 2^-y (shift +
+  quadratic). Inner loop: 1 ldr + 1 str per blended pixel, 0 for pixels past
+  the cutoff, nothing re-read from the table.
+- Gate: packed-b passes (38.34 dB min). packed-a is 37.97 on `close`. Both are
+  3-3.5 dB closer to the float original than the goldens, which accumulate
+  in RGB565.

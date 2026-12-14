@@ -52,7 +52,8 @@ static void draw_text_shadowed(uint16_t *px, int y0, int h, int y, int scale,
   font_draw_text(px, y0, h, x, y, scale, color, text);
 }
 
-static void draw_strip(uint16_t *px, int y0, int h, void *vctx) {
+static void draw_strip(void *buf, int y0, int h, void *vctx) {
+  uint16_t *px = buf;
   const frame_ctx_t *ctx = vctx;
 
   /* Gradient: red rises left to right, blue rises top to bottom, and green

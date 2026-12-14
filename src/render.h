@@ -60,7 +60,7 @@ void render_frame(const render_camera_t *cam, int scale, render_stats_t *stats);
 /* Raster variants (stage 6), selectable at runtime. */
 int render_variant_count(void);
 const char *render_variant_name(int v);
-bool render_variant_in_bench(int v);  /* false for opt-in variants that may fault */
+bool render_variant_gated(int v);  /* false: experimental, not held to the make-test PSNR */
 int render_get_variant(void);
 void render_set_variant(int v);
 

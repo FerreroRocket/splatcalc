@@ -128,7 +128,7 @@ static int render_main(int argc, char *argv[]) {
       render_set_variant(v);
     } else if (!strcmp(argv[i], "--variants")) {
       for (int v = 0; v < render_variant_count(); v++)
-        printf("%s%s\n", render_variant_name(v), render_variant_in_bench(v) ? "" : " (opt-in)");
+        printf("%s%s\n", render_variant_name(v), render_variant_gated(v) ? "" : " (ungated)");
       return 0;
     } else if (!strcmp(argv[i], "--microbench")) {
       micro = true;
@@ -168,10 +168,12 @@ static int render_main(int argc, char *argv[]) {
   if (micro) {
     microbench_t mb;
     microbench_run(data, n, &mb);
-    printf("microbench ns/iter alu=%u.%u strip=%u.%u stack=%u.%u flash=%u.%u\n",
-           (unsigned)mb.alu / 10, (unsigned)mb.alu % 10, (unsigned)mb.strip / 10,
-           (unsigned)mb.strip % 10, (unsigned)mb.stack / 10, (unsigned)mb.stack % 10,
-           (unsigned)mb.flash / 10, (unsigned)mb.flash % 10);
+#define T(v) (unsigned)(v) / 10, (unsigned)(v) % 10
+    printf("microbench ns/iter alu=%u.%u strip16=%u.%u strip32=%u.%u stack=%u.%u flash=%u.%u"
+           " lut_ram=%u.%u lut_flash=%u.%u udiv=%u.%u\n",
+           T(mb.alu), T(mb.strip16), T(mb.strip32), T(mb.stack), T(mb.flash), T(mb.lut_ram),
+           T(mb.lut_flash), T(mb.udiv));
+#undef T
   }
   return 0;
 }

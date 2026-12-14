@@ -305,7 +305,7 @@ def to_rgb8(img):
 #    After the last splat, per pixel: ch = (cbar * (255 - t8) + 127) / 255.
 # 5. scale 2: each pixel is pushed as a 2x2 block.
 
-TABLE_MAX = 4224     # must equal RENDER_TABLE_MAX in src/budget.h
+TABLE_MAX = 4960     # must equal RENDER_TABLE_MAX in src/budget.h
 R_MAX = 255
 D_MAX = 9.0
 LUT_SIZE = 256

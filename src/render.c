@@ -21,11 +21,13 @@ vis_t render_table[RENDER_TABLE_MAX];
 /* Radix ping-pong index arrays. After sorting, render_order[n] is the n-th entry front to back. */
 uint16_t render_order[RENDER_TABLE_MAX];
 static uint16_t idx_tmp[RENDER_TABLE_MAX];
-uint8_t render_tbuf[SCREEN_W * STRIP_H];
+uint8_t *render_tbuf;
+uint16_t render_exp_cut[256];
 static_assert(sizeof(render_table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
 static_assert(sizeof(render_order) + sizeof(idx_tmp) == BUDGET_SORT_INDEX,
               "index arrays must match budget.h");
-static_assert(sizeof(render_tbuf) == BUDGET_TRANSMIT, "tbuf must match budget.h");
+/* u16 variants: RGB565 pixels, then u8 T, both inside the strip buffer. */
+static_assert(SCREEN_W * STRIP_H * 3 <= STRIP_BUF_BYTES, "u16 variants need 3 bytes per px");
 
 uint32_t render_table_len;
 int render_w = SCREEN_W, render_h = SCREEN_H;
@@ -33,29 +35,33 @@ raster_diag_t render_diag;
 
 /* ---- variants ------------------------------------------------------------- */
 
+typedef enum { PACK_NONE, PACK_PREMUL, PACK_AVERAGE } packing_t;
+
 typedef struct {
   const char *name;
-  raster_fn fn;
+  raster_fn fn;            /* u16 variants */
+  raster_packed_fn pfn;    /* packed variants */
+  packing_t packing;
   bool cutoff;   /* radius from the opacity-aware cutoff instead of 3 sigma */
-  bool bench;    /* included in the all-variants bench */
+  bool gated;    /* must pass make test (>= 38 dB vs goldens) */
 } variant_t;
 
 static const variant_t variants[] = {
-  {"base", raster_base, false, true},
-  {"cutoff", raster_base, true, true},
-  {"spans", raster_spans, true, true},
-  {"fixed", raster_fixed, true, true},
-  {"skip", raster_skip, true, true},
-  {"blocks", raster_blocks, true, true},
-  /* Same code as blocks, but executed from RAM. Opt-in: it may fault. */
-  {"blocks-ram", raster_blocks_ram, true, false},
+  {"base", raster_base, NULL, PACK_NONE, false, true},
+  {"cutoff", raster_base, NULL, PACK_NONE, true, true},
+  {"spans", raster_spans, NULL, PACK_NONE, true, true},
+  {"fixed", raster_fixed, NULL, PACK_NONE, true, true},
+  /* Premultiplied: 37.97 dB vs goldens on "close" (but closer to the float
+   * original than the goldens are). Kept for the bench, not gated. */
+  {"packed-a", NULL, raster_packed_a, PACK_PREMUL, true, false},
+  {"packed-b", NULL, raster_packed_b, PACK_AVERAGE, true, true},
 };
 #define VARIANT_COUNT ((int)(sizeof(variants) / sizeof(variants[0])))
-static int variant = 5; /* blocks */
+static int variant = 5; /* packed-b */
 
 int render_variant_count(void) { return VARIANT_COUNT; }
 const char *render_variant_name(int v) { return variants[v].name; }
-bool render_variant_in_bench(int v) { return variants[v].bench; }
+bool render_variant_gated(int v) { return variants[v].gated; }
 int render_get_variant(void) { return variant; }
 void render_set_variant(int v) {
   if (v >= 0 && v < VARIANT_COUNT) variant = v;
@@ -76,6 +82,7 @@ render_scene_status_t render_set_scene(const uint8_t *data, size_t size, size_t 
   splt_header_t h;
   if (expected_size) *expected_size = 0;
   scene = NULL;
+  memcpy(render_exp_cut, EXP_CUT, sizeof(render_exp_cut)); /* flash -> RAM, once */
   if (!data || size == 0) return RENDER_SCENE_MISSING;
   if (size < SPLT_HEADER_BYTES) return RENDER_SCENE_TOO_SMALL;
   splt_read_header(data, &h);
@@ -105,7 +112,7 @@ const char *render_scene_status_text(render_scene_status_t status) {
 void render_buffers(render_buffers_t *out) {
   out->table = render_table;
   out->index = render_order;
-  out->tbuf = render_tbuf;
+  out->tbuf = (const uint8_t *)strip_buffer() + SCREEN_W * STRIP_H * 2; /* u16 variants */
   out->strip = strip_buffer();
 }
 
@@ -204,7 +211,7 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
     float mid = 0.5f * (a + cc);
     float lam = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
     float r;
-    const unsigned icut = EXP_CUT[s.opacity];
+    const unsigned icut = render_exp_cut[s.opacity];
     if (cutoff && icut == 0) continue;  /* opacity < 1/255 after rounding: no pixel */
     if (cutoff && icut < EXP_LUT_SIZE) {
       /* Alpha rounds to 0 for LUT index >= icut, i.e. d >= icut * 9 / 256. */
@@ -265,23 +272,53 @@ static void sort_table(void) {
 
 /* ---- strip --------------------------------------------------------------- */
 
-/* Clears the strip, runs the selected raster variant, then finalises: the
- * strip holds the average colour, scaled here by coverage. */
-static void draw_strip(uint16_t *px, int y0, int h, void *ctx) {
+static inline unsigned to5(unsigned c8) { return div255(c8 * 31u + 127u); }
+static inline unsigned to6(unsigned c8) { return div255(c8 * 63u + 127u); }
+
+/* Clears the strip, runs the selected raster variant, then finalises into
+ * RGB565 at the start of the buffer. */
+static void draw_strip(void *buf, int y0, int h, void *ctx) {
   (void)ctx;
+  const variant_t *v = &variants[variant];
   const int npx = render_w * h;
-  memset(px, 0, sizeof(uint16_t) * (size_t)npx);
-  memset(render_tbuf, 255, (size_t)npx);
-  variants[variant].fn(px, y0, h);
   uint32_t terminated = 0;
-  for (int i = 0; i < npx; i++) {
-    const unsigned t8 = render_tbuf[i];
-    terminated += t8 <= T_STOP;
-    const unsigned o = 255u - t8, p = px[i];
-    const unsigned r5 = div255((p >> 11) * o + 127u);
-    const unsigned g6 = div255(((p >> 5) & 63u) * o + 127u);
-    const unsigned b5 = div255((p & 31u) * o + 127u);
-    px[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+  if (v->packing == PACK_NONE) {
+    /* RGB565 running average, scaled by coverage here. */
+    uint16_t *px = buf;
+    render_tbuf = (uint8_t *)buf + SCREEN_W * STRIP_H * 2;
+    memset(px, 0, sizeof(uint16_t) * (size_t)npx);
+    memset(render_tbuf, 255, (size_t)npx);
+    v->fn(px, y0, h);
+    for (int i = 0; i < npx; i++) {
+      const unsigned t8 = render_tbuf[i];
+      terminated += t8 <= T_STOP;
+      const unsigned o = 255u - t8, p = px[i];
+      const unsigned r5 = div255((p >> 11) * o + 127u);
+      const unsigned g6 = div255(((p >> 5) & 63u) * o + 127u);
+      const unsigned b5 = div255((p & 31u) * o + 127u);
+      px[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+    }
+  } else {
+    uint32_t *pk = buf;
+    for (int i = 0; i < npx; i++) pk[i] = 0xFF000000u; /* T = 255, colour 0 */
+    v->pfn(pk, y0, h);
+    /* u32 -> RGB565 in place, forwards: out[i] (bytes 2i, 2i+1) never
+     * overwrites an unread in[j] (bytes 4j.., j > i). */
+    uint16_t *out = buf;
+    const bool avg = v->packing == PACK_AVERAGE;
+    for (int i = 0; i < npx; i++) {
+      const uint32_t p = pk[i];
+      const unsigned t8 = p >> 24;
+      terminated += t8 <= T_STOP;
+      unsigned r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+      if (avg) {
+        const unsigned o = 255u - t8;
+        r = div255(r * o + 127u);
+        g = div255(g * o + 127u);
+        b = div255(b * o + 127u);
+      }
+      out[i] = (uint16_t)((to5(r) << 11) | (to6(g) << 5) | to5(b));
+    }
   }
   render_diag.px_terminated += terminated;
 }

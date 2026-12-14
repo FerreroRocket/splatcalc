@@ -4,7 +4,7 @@ A Gaussian splat viewer for the NumWorks N0120 calculator, built as a native
 NWA app (STM32H725 Cortex-M7 @ 550 MHz, 320x240 RGB565 screen, about 149 KB
 of app RAM).
 
-Status: **stage 6** (raster performance: runtime-switchable raster variants). The device app is a
+Status: **stage 7** (packed per-pixel state: one load and one store per pixel). The device app is a
 viewer for the scene:
 
 | Key | Action |
@@ -92,7 +92,7 @@ src/            C sources
   platform.h      platform interface. Core code includes only this
   platform_eadk.c     device backend
   platform_desktop.c  desktop backend (writes PPM, no SDL)
-  strip.c/.h      320x40 strip renderer (the only path to the screen)
+  strip.c/.h      320x20 strip renderer, one u32 per pixel (the only path to the screen)
   font.c/.h       5x7 bitmap font drawn into strips
   app.c/.h        stage 0 hello-world scene (desktop test only)
   viewer.c/.h     device viewer: orbit, bench, diagnostics (platform-agnostic)
@@ -108,7 +108,7 @@ docs/           PLAN.md milestones, FORMAT.md scene.bin layout
 ## Raster variants
 
 All variants are in the same .nwa. **Var** cycles through them, and the bench (0)
-measures each one. `make test` checks every variant against the goldens.
+measures each one. `make test` checks every gated variant against the goldens.
 
 | Variant | What it adds |
 |---|---|
@@ -116,14 +116,18 @@ measures each one. `make test` checks every variant against the goldens.
 | cutoff | radius where alpha rounds to 0 for this opacity (`EXP_CUT`); drops splats with opacity < 1/255 |
 | spans | per row, only the x interval where d < cutoff (solved from the conic) |
 | fixed | integer inner loop: forward-differenced fixed-point d, LUT index = d >> 16, divide-free blend (`RECIP` LUT) |
-| skip | per-row live range (leftmost / rightmost unsaturated pixel), finished rows skipped, the strip stops when every row is finished |
-| blocks | skip + a mask of finished 8-pixel blocks that the inner loop jumps over (default) |
-| blocks-ram | blocks, executed from RAM (`.data`). It is opt-in and only benched when selected, because it may fault |
+| packed-a | one u32 per pixel (T + R8G8B8), one load and one store per blended pixel, exp via 2^-y (shift + quadratic, no LUT), premultiplied colour with a saturating add. **Ungated**: 37.97 dB vs goldens on `close` |
+| packed-b | as packed-a, but running-average colour with one UDIV per blend (default) |
+
+The u16 variants (base to fixed) keep RGB565 plus a u8 transmittance buffer,
+both carved from the same 25.6 KB strip buffer.
 
 Bench screen: the microbenchmarks in ns per iteration are
-- alu: an ALU loop with no memory access
-- strip: read-modify-write over the strip buffer
-- stk: the same over 1 KB on the stack
+- alu: an LCG loop with no memory access
+- rmw16 / rmw32: u16 / u32 read-modify-write over the strip buffer, per access
+- stk: u16 read-modify-write over 1 KB on the stack
 - flash: 32-bit reads over 64 KB of the scene
+- lutR / lutF: the LCG plus one byte from a 256-B table in RAM / in flash
+- udiv: the LCG plus one UDIV
 
 After that comes one line per variant: raster ms per pose, kpx evaluated per frame, and ns per evaluated pixel. The screen ends with the mean projection, sort and push time, the best variant's fps, and the buffer addresses.

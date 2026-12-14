@@ -22,8 +22,9 @@ from splatlib import H, TABLE_MAX, W, load_cameras, psnr, read_png, read_ppm
 
 
 def variants(args):
+    """[(name, gated)]: "(ungated)" variants are reported but cannot fail the test."""
     res = subprocess.run([args.bin, "--variants"], capture_output=True, text=True, check=True)
-    return [l.split()[0] for l in res.stdout.splitlines() if l.strip()]
+    return [(l.split()[0], "(ungated)" not in l) for l in res.stdout.splitlines() if l.strip()]
 
 
 def run(args, pose, fov, scale, variant):
@@ -67,8 +68,8 @@ def main():
     fov = str(cams.get("fov_y", 60.0))
     summary = []
     bufs = ""
-    for variant in variants(args):
-        print(f"\n== variant {variant}")
+    for variant, gated in variants(args):
+        print(f"\n== variant {variant}{'' if gated else ' (ungated: reported, not required)'}")
         print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
               f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
         diag = []
@@ -80,7 +81,7 @@ def main():
                 print(f"{pose['name']:<10} FAIL: {bufs if st is None else err}")
                 ok = False
                 continue
-            bad = p_full < args.min_psnr or p_lo < args.min_psnr
+            bad = gated and (p_full < args.min_psnr or p_lo < args.min_psnr)
             ok &= not bad
             worst = min(worst, p_full, p_lo)
             print(f"{pose['name']:<10} {p_full:>8.2f} {p_lo:>8.2f} {st['visible']:>7} {st['dropped']:>5}"
@@ -99,13 +100,14 @@ def main():
         if diag:
             px = sum(st["px_evaluated"] for _, st in diag)
             us = sum(st["raster_us"] for _, st in diag)
-            summary.append((variant, worst, px / len(diag), us / len(diag) / 1000,
+            summary.append((variant + ("" if gated else "*"), worst, px / len(diag), us / len(diag) / 1000,
                             us * 1000 / px if px else 0))
 
     print(f"\n{'variant':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
           "   (full res, mean over poses)")
     for v, worst, px, ms, ns in summary:
         print(f"{v:<10} {worst:>7.2f} {px / 1000:>10.0f} {ms:>8.2f} {ns:>6.1f}")
+    print("* ungated: below --min-psnr is reported, not a failure")
     print(bufs)
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
     print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden, full and half res (min {args.min_psnr} dB)")

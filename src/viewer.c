@@ -133,11 +133,6 @@ typedef struct {
   uint32_t px_evaluated;                  /* sum over poses (one run each) */
 } variant_row_t;
 
-static bool bench_variant(int v) {
-  /* Opt-in variants (code in RAM, may fault) run only when selected. */
-  return render_variant_in_bench(v) || v == render_get_variant();
-}
-
 /* Microbenchmarks, then every bench variant x every pose x BENCH_RUNS.
  * The results fit one screen (17 text rows). */
 static void run_bench(const uint8_t *scene, size_t size) {
@@ -152,8 +147,7 @@ static void run_bench(const uint8_t *scene, size_t size) {
   const int nv = render_variant_count() < MAX_VARIANTS ? render_variant_count() : MAX_VARIANTS;
   uint32_t proj = 0, sort = 0, push = 0, frames = 0;
   for (int v = 0; v < nv; v++) {
-    if (!bench_variant(v)) continue;
-    render_set_variant(v);
+        render_set_variant(v);
     for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
       orbit_t o = pose_orbit(p);
       for (int r = 0; r < BENCH_RUNS; r++) {
@@ -174,20 +168,30 @@ static void run_bench(const uint8_t *scene, size_t size) {
   platform_fill(BLACK);
   int row = 0;
   line_t l = {.len = 0};
-  put_s(&l, "ns/it alu");
+  put_s(&l, "ns alu");
   put_tenths_w(&l, mb.alu, 5);
-  put_s(&l, " strip");
-  put_tenths_w(&l, mb.strip, 5);
+  put_s(&l, " rmw16");
+  put_tenths_w(&l, mb.strip16, 5);
+  put_s(&l, " rmw32");
+  put_tenths_w(&l, mb.strip32, 5);
   put_s(&l, " stk");
   put_tenths_w(&l, mb.stack, 5);
-  put_s(&l, " flash");
+  platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
+  line_reset(&l);
+  put_s(&l, "flash");
   put_tenths_w(&l, mb.flash, 5);
+  put_s(&l, " lutR");
+  put_tenths_w(&l, mb.lut_ram, 5);
+  put_s(&l, " lutF");
+  put_tenths_w(&l, mb.lut_flash, 5);
+  put_s(&l, " udiv");
+  put_tenths_w(&l, mb.udiv, 5);
   platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
 
   /* One line per variant: raster ms per pose, kpx evaluated per frame,
    * ns per evaluated pixel. */
   line_reset(&l);
-  put_s(&l, "rast ms");
+  put_s(&l, "rast ms  ");
   for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
     char name[4];
     int i = 0;
@@ -200,13 +204,12 @@ static void run_bench(const uint8_t *scene, size_t size) {
   platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
   int best = -1;
   for (int v = 0; v < nv; v++) {
-    if (!bench_variant(v)) continue;
-    uint32_t raster = 0;
+        uint32_t raster = 0;
     for (int p = 0; p < CAMERA_POSE_COUNT; p++) raster += rows[v].raster_us[p];
     const uint32_t px = rows[v].px_evaluated; /* one run per pose */
     line_reset(&l);
     put_s(&l, render_variant_name(v));
-    pad_to(&l, 7);
+    pad_to(&l, 9);
     for (int p = 0; p < CAMERA_POSE_COUNT; p++)
       put_u_w(&l, (rows[v].raster_us[p] / BENCH_RUNS + 500) / 1000, 4);
     put_u_w(&l, (px / CAMERA_POSE_COUNT + 500) / 1000, 5);

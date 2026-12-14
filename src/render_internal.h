@@ -33,7 +33,11 @@ typedef struct {
 
 extern vis_t render_table[RENDER_TABLE_MAX];
 extern uint16_t render_order[RENDER_TABLE_MAX]; /* sorted: front to back */
-extern uint8_t render_tbuf[SCREEN_W * STRIP_H];
+/* u16 variants: transmittance per pixel, carved out of the strip buffer
+ * right after the RGB565 pixels. Set by draw_strip for each strip. */
+extern uint8_t *render_tbuf;
+/* EXP_CUT copied to RAM (no flash tables during a frame). */
+extern uint16_t render_exp_cut[256];
 extern uint32_t render_table_len;
 extern int render_w, render_h;                  /* render resolution */
 
@@ -48,16 +52,21 @@ typedef struct {
 extern raster_diag_t render_diag;
 
 /* A raster variant walks the sorted table for one strip: render rows
- * [y0, y0 + h), row stride render_w. The strip buffer and render_tbuf are
- * already cleared; the caller finalises. */
+ * [y0, y0 + h), row stride render_w. The caller clears the buffers and
+ * finalises.
+ * u16 variants: RGB565 running average in px, u8 transmittance in render_tbuf.
+ * packed variants: one u32 per pixel, T in bits 24..31 and colour
+ * R8 G8 B8 in bits 16..23, 8..15, 0..7 (meaning depends on the variant). */
 typedef void (*raster_fn)(uint16_t *px, int y0, int h);
+typedef void (*raster_packed_fn)(uint32_t *px, int y0, int h);
 
 void raster_base(uint16_t *px, int y0, int h);   /* bbox, float d, divides */
 void raster_spans(uint16_t *px, int y0, int h);  /* exact per-row spans, float d */
 void raster_fixed(uint16_t *px, int y0, int h);  /* spans + integer inner loop */
-void raster_skip(uint16_t *px, int y0, int h);   /* fixed + saturation tracking */
-void raster_blocks(uint16_t *px, int y0, int h); /* skip + finished 8-px blocks */
-void raster_blocks_ram(uint16_t *px, int y0, int h); /* raster_blocks, code in RAM */
+/* packed-a: premultiplied colour, C += c * alpha * T (no divide). */
+void raster_packed_a(uint32_t *px, int y0, int h);
+/* packed-b: running-average colour, one UDIV per contribution. */
+void raster_packed_b(uint32_t *px, int y0, int h);
 
 /* ---- helpers shared by the variants (inlined, so the RAM copy calls nothing) */
 
