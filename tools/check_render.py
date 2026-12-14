@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Render test: render every pose in tests/cameras.json with the desktop C
-renderer, at full resolution against tests/golden/<pose>.png and at half
-resolution (pixel-doubled) against tests/golden/<pose>_lo.png. Both come
-from the numpy reference. It PASSES when every image reaches --min-psnr.
-Also checks that src/exp_lut.h and splatlib.TABLE_MAX match the C side, and
-prints the raster diagnostics.
+renderer, with EVERY raster variant (--variants), at full resolution against
+tests/golden/<pose>.png and at half resolution (pixel-doubled) against
+tests/golden/<pose>_lo.png. Both come from the numpy reference. It PASSES
+when every image reaches --min-psnr. Also checks that src/exp_lut.h and
+splatlib.TABLE_MAX match the C side, and prints the raster diagnostics and
+a per-variant summary.
 
 Usage: python3 tools/check_render.py [--bin build/desktop/splatcalc_desktop]
            [--scene assets/scene.bin] [--cameras tests/cameras.json]
@@ -20,10 +21,17 @@ from gen_exp_lut import render_header
 from splatlib import H, TABLE_MAX, W, load_cameras, psnr, read_png, read_ppm
 
 
-def run(args, pose, fov, scale):
+def variants(args):
+    res = subprocess.run([args.bin, "--variants"], capture_output=True, text=True, check=True)
+    return [l.split()[0] for l in res.stdout.splitlines() if l.strip()]
+
+
+def run(args, pose, fov, scale, variant):
     suffix = "" if scale == 1 else "_lo"
-    out = Path(args.out) / f"{pose['name']}{suffix}.ppm"
-    cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--scale", str(scale), "--cam",
+    out = Path(args.out) / variant / f"{pose['name']}{suffix}.ppm"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--scale", str(scale),
+           "--variant", variant, "--cam",
            str(pose["yaw"]), str(pose["pitch"]), str(pose["distance"]), fov]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -57,33 +65,47 @@ def main():
 
     cams = load_cameras(args.cameras)
     fov = str(cams.get("fov_y", 60.0))
-    Path(args.out).mkdir(parents=True, exist_ok=True)
-    print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
-          f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
-    diag = []
+    summary = []
     bufs = ""
-    for pose in cams["poses"]:
-        st, p_full, bufs = run(args, pose, fov, 1)
-        st_lo, p_lo, err = run(args, pose, fov, 2)
-        if st is None or st_lo is None:
-            print(f"{pose['name']:<10} FAIL: {bufs if st is None else err}")
-            ok = False
-            continue
-        bad = p_full < args.min_psnr or p_lo < args.min_psnr
-        ok &= not bad
-        print(f"{pose['name']:<10} {p_full:>8.2f} {p_lo:>8.2f} {st['visible']:>7} {st['dropped']:>5}"
-              f" {st['project_us'] / 1000:>6.2f} {st['sort_us'] / 1000:>6.2f}"
-              f" {st['raster_us'] / 1000:>6.2f} {st['push_us'] / 1000:>6.2f}"
-              f"{'  < FAIL' if bad else ''}")
-        diag.append((pose["name"], st))
+    for variant in variants(args):
+        print(f"\n== variant {variant}")
+        print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
+              f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
+        diag = []
+        worst = float("inf")
+        for pose in cams["poses"]:
+            st, p_full, bufs = run(args, pose, fov, 1, variant)
+            st_lo, p_lo, err = run(args, pose, fov, 2, variant)
+            if st is None or st_lo is None:
+                print(f"{pose['name']:<10} FAIL: {bufs if st is None else err}")
+                ok = False
+                continue
+            bad = p_full < args.min_psnr or p_lo < args.min_psnr
+            ok &= not bad
+            worst = min(worst, p_full, p_lo)
+            print(f"{pose['name']:<10} {p_full:>8.2f} {p_lo:>8.2f} {st['visible']:>7} {st['dropped']:>5}"
+                  f" {st['project_us'] / 1000:>6.2f} {st['sort_us'] / 1000:>6.2f}"
+                  f" {st['raster_us'] / 1000:>6.2f} {st['push_us'] / 1000:>6.2f}"
+                  f"{'  < FAIL' if bad else ''}")
+            diag.append((pose["name"], st))
 
-    print(f"\n{'pose':<10} {'overlaps':>8} {'px_bbox':>8} {'saturated':>9} {'contribs':>8}"
-          f" {'term %':>6} {'ns/px':>6} {'area':>6}   (full res)")
-    for name, st in diag:
-        ns = st["raster_us"] * 1000 / st["px_bbox"] if st["px_bbox"] else 0
-        area = st["bbox_area"] / st["visible"] if st["visible"] else 0
-        print(f"{name:<10} {st['overlaps']:>8} {st['px_bbox']:>8} {st['px_saturated']:>9}"
-              f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f} {area:>6.0f}")
+        print(f"{'pose':<10} {'overlaps':>8} {'px_eval':>8} {'saturated':>9} {'contribs':>8}"
+              f" {'term %':>6} {'ns/px':>6} {'area':>6}   (full res)")
+        for name, st in diag:
+            ns = st["raster_us"] * 1000 / st["px_evaluated"] if st["px_evaluated"] else 0
+            area = st["bbox_area"] / st["visible"] if st["visible"] else 0
+            print(f"{name:<10} {st['overlaps']:>8} {st['px_evaluated']:>8} {st['px_saturated']:>9}"
+                  f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f} {area:>6.0f}")
+        if diag:
+            px = sum(st["px_evaluated"] for _, st in diag)
+            us = sum(st["raster_us"] for _, st in diag)
+            summary.append((variant, worst, px / len(diag), us / len(diag) / 1000,
+                            us * 1000 / px if px else 0))
+
+    print(f"\n{'variant':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
+          "   (full res, mean over poses)")
+    for v, worst, px, ms, ns in summary:
+        print(f"{v:<10} {worst:>7.2f} {px / 1000:>10.0f} {ms:>8.2f} {ns:>6.1f}")
     print(bufs)
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
     print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden, full and half res (min {args.min_psnr} dB)")

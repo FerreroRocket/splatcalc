@@ -9,46 +9,60 @@
 #include "budget.h"
 #include "exp_lut.h"
 #include "platform.h"
+#include "render_internal.h"
 #include "scene_format.h"
 #include "strip.h"
 
-#define NEAR_Z     0.2f
-#define DILATE     0.3f
-#define R_MAX      255
-#define LUT_SCALE  ((float)(EXP_LUT_SIZE / 9.0))  /* LUT covers d in [0, 9) */
-#define A_MAX      252                             /* 0.99 * 255 */
-#define T_STOP     5                               /* t8 <= 5 means T < 0.02 */
 #define DEG2RAD    0.017453292519943295f
-
-/* One visible splat, in render-resolution screen space. 16 bytes. */
-typedef struct {
-  int16_t x16, y16;     /* centre, 12.4 fixed-point pixels */
-  uint16_t conic[3];    /* inverse 2D covariance (a, b, c) as bfloat16 */
-  uint16_t key;         /* view depth, 0 = zmin .. 65535 = zmax */
-  uint16_t rgb565;
-  uint8_t opacity;      /* 0..255 */
-  uint8_t radius;       /* 3 sigma in pixels, at most R_MAX */
-} vis_t;
 
 static_assert(sizeof(vis_t) == RENDER_ENTRY_BYTES, "vis_t must be 16 bytes");
 
-static vis_t table[RENDER_TABLE_MAX];
-/* Radix ping-pong index arrays. After sorting, idx_a[n] is the n-th entry front to back. */
-static uint16_t idx_a[RENDER_TABLE_MAX], idx_b[RENDER_TABLE_MAX];
-static uint8_t tbuf[SCREEN_W * STRIP_H];
-static_assert(sizeof(table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
-static_assert(sizeof(idx_a) + sizeof(idx_b) == BUDGET_SORT_INDEX, "index arrays must match budget.h");
-static_assert(sizeof(tbuf) == BUDGET_TRANSMIT, "tbuf must match budget.h");
+vis_t render_table[RENDER_TABLE_MAX];
+/* Radix ping-pong index arrays. After sorting, render_order[n] is the n-th entry front to back. */
+uint16_t render_order[RENDER_TABLE_MAX];
+static uint16_t idx_tmp[RENDER_TABLE_MAX];
+uint8_t render_tbuf[SCREEN_W * STRIP_H];
+static_assert(sizeof(render_table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
+static_assert(sizeof(render_order) + sizeof(idx_tmp) == BUDGET_SORT_INDEX,
+              "index arrays must match budget.h");
+static_assert(sizeof(render_tbuf) == BUDGET_TRANSMIT, "tbuf must match budget.h");
+
+uint32_t render_table_len;
+int render_w = SCREEN_W, render_h = SCREEN_H;
+raster_diag_t render_diag;
+
+/* ---- variants ------------------------------------------------------------- */
+
+typedef struct {
+  const char *name;
+  raster_fn fn;
+  bool cutoff;   /* radius from the opacity-aware cutoff instead of 3 sigma */
+  bool bench;    /* included in the all-variants bench */
+} variant_t;
+
+static const variant_t variants[] = {
+  {"base", raster_base, false, true},
+  {"cutoff", raster_base, true, true},
+  {"spans", raster_spans, true, true},
+  {"fixed", raster_fixed, true, true},
+  {"skip", raster_skip, true, true},
+  {"blocks", raster_blocks, true, true},
+  /* Same code as blocks, but executed from RAM. Opt-in: it may fault. */
+  {"blocks-ram", raster_blocks_ram, true, false},
+};
+#define VARIANT_COUNT ((int)(sizeof(variants) / sizeof(variants[0])))
+static int variant = 5; /* blocks */
+
+int render_variant_count(void) { return VARIANT_COUNT; }
+const char *render_variant_name(int v) { return variants[v].name; }
+bool render_variant_in_bench(int v) { return variants[v].bench; }
+int render_get_variant(void) { return variant; }
+void render_set_variant(int v) {
+  if (v >= 0 && v < VARIANT_COUNT) variant = v;
+}
 
 static const uint8_t *scene;   /* scene.bin in flash, any alignment */
 static splt_header_t hdr;      /* RAM copy of its 36-byte header */
-static uint32_t table_len;
-
-/* Render resolution for the current frame. */
-static int rw = SCREEN_W, rh = SCREEN_H;
-
-/* Raster diagnostics for the current frame. */
-static uint32_t d_overlaps, d_px_bbox, d_px_saturated, d_contribs, d_px_terminated;
 
 /* ---- helpers ------------------------------------------------------------ */
 
@@ -57,16 +71,6 @@ static uint16_t bf16_encode(float f) {
   memcpy(&b, &f, 4);
   return (uint16_t)((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16); /* nearest, ties to even */
 }
-
-static float bf16_decode(uint16_t h) {
-  uint32_t b = (uint32_t)h << 16;
-  float f;
-  memcpy(&f, &b, 4);
-  return f;
-}
-
-static int imin(int a, int b) { return a < b ? a : b; }
-static int imax(int a, int b) { return a > b ? a : b; }
 
 render_scene_status_t render_set_scene(const uint8_t *data, size_t size, size_t *expected_size) {
   splt_header_t h;
@@ -99,9 +103,9 @@ const char *render_scene_status_text(render_scene_status_t status) {
 }
 
 void render_buffers(render_buffers_t *out) {
-  out->table = table;
-  out->index = idx_a;
-  out->tbuf = tbuf;
+  out->table = render_table;
+  out->index = render_order;
+  out->tbuf = render_tbuf;
   out->strip = strip_buffer();
 }
 
@@ -140,7 +144,7 @@ static void make_camera(const render_camera_t *rc, cam_t *c) {
     c->W[2][i] = fwd[i];
     c->campos[i] = center[i] + dist * off[i];
   }
-  c->fx = c->fy = 0.5f * (float)rh / tanf(0.5f * rc->fov_y_deg * DEG2RAD);
+  c->fx = c->fy = 0.5f * (float)render_h / tanf(0.5f * rc->fov_y_deg * DEG2RAD);
   c->zmin = dist - radius;
   c->zmax = dist + radius;
 }
@@ -158,10 +162,11 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
   const float cs = hdr.cov_scale;
   const float zscale = 65535.0f / (c->zmax - c->zmin);
   const unsigned lut0 = EXP_LUT[0];
-  const float fw = (float)rw, fh = (float)rh;
+  const float fw = (float)render_w, fh = (float)render_h;
+  const bool cutoff = variants[variant].cutoff;
   uint32_t area = 0;
 
-  table_len = 0;
+  render_table_len = 0;
   *dropped = 0;
   for (unsigned n = 0; n < hdr.count; n++) {
     splt_splat_t s;
@@ -198,24 +203,32 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
 
     float mid = 0.5f * (a + cc);
     float lam = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
-    float r = fminf(ceilf(3.0f * sqrtf(lam)), (float)R_MAX);
+    float r;
+    const unsigned icut = EXP_CUT[s.opacity];
+    if (cutoff && icut == 0) continue;  /* opacity < 1/255 after rounding: no pixel */
+    if (cutoff && icut < EXP_LUT_SIZE) {
+      /* Alpha rounds to 0 for LUT index >= icut, i.e. d >= icut * 9 / 256. */
+      r = fminf(ceilf(sqrtf((float)icut * (9.0f / EXP_LUT_SIZE) * lam)), (float)R_MAX);
+    } else {
+      r = fminf(ceilf(3.0f * sqrtf(lam)), (float)R_MAX);
+    }
     float u = c->fx * t[0] * iz + 0.5f * fw;
     float v = c->fy * t[1] * iz + 0.5f * fh;
     if (u + r < -1.0f || u - r > fw + 1.0f || v + r < -1.0f || v - r > fh + 1.0f) continue;
 
     int x16 = (int)floorf(u * 16.0f + 0.5f), y16 = (int)floorf(v * 16.0f + 0.5f);
     float uq = x16 * (1.0f / 16.0f), vq = y16 * (1.0f / 16.0f);
-    int bx = imin(rw, (int)ceilf(uq + r) + 1) - imax(0, (int)floorf(uq - r));
-    int by = imin(rh, (int)ceilf(vq + r) + 1) - imax(0, (int)floorf(vq - r));
+    int bx = imin(render_w, (int)ceilf(uq + r) + 1) - imax(0, (int)floorf(uq - r));
+    int by = imin(render_h, (int)ceilf(vq + r) + 1) - imax(0, (int)floorf(vq - r));
     if (bx <= 0 || by <= 0) continue;
 
-    if (table_len == RENDER_TABLE_MAX) {
+    if (render_table_len == RENDER_TABLE_MAX) {
       (*dropped)++;
       continue;
     }
     area += (uint32_t)(bx * by);
     float kf = floorf((t[2] - c->zmin) * zscale + 0.5f);
-    vis_t *e = &table[table_len++];
+    vis_t *e = &render_table[render_table_len++];
     e->x16 = (int16_t)x16;
     e->y16 = (int16_t)y16;
     e->conic[0] = bf16_encode(cc / det);
@@ -229,106 +242,48 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
   return area;
 }
 
-/* Stable LSD radix sort of the keys, 2 x 8 bits, into idx_a. Equal keys stay
- * in table (= file) order. */
+/* Stable LSD radix sort of the keys, 2 x 8 bits, into render_order. Equal
+ * keys stay in table (= file) order. */
 static void sort_table(void) {
   uint16_t count[256];
-  const uint32_t n = table_len;
-  /* Pass 1: low byte, from the identity order into idx_b. */
+  const uint32_t n = render_table_len;
+  const vis_t *t = render_table;
+  /* Pass 1: low byte, from the identity order into idx_tmp. */
   memset(count, 0, sizeof(count));
-  for (uint32_t i = 0; i < n; i++) count[table[i].key & 0xFFu]++;
+  for (uint32_t i = 0; i < n; i++) count[t[i].key & 0xFFu]++;
   for (uint32_t b = 0, sum = 0; b < 256; b++) { uint16_t c = count[b]; count[b] = (uint16_t)sum; sum += c; }
-  for (uint32_t i = 0; i < n; i++) idx_b[count[table[i].key & 0xFFu]++] = (uint16_t)i;
-  /* Pass 2: high byte, idx_b into idx_a. */
+  for (uint32_t i = 0; i < n; i++) idx_tmp[count[t[i].key & 0xFFu]++] = (uint16_t)i;
+  /* Pass 2: high byte, idx_tmp into render_order. */
   memset(count, 0, sizeof(count));
-  for (uint32_t i = 0; i < n; i++) count[table[i].key >> 8]++;
+  for (uint32_t i = 0; i < n; i++) count[t[i].key >> 8]++;
   for (uint32_t b = 0, sum = 0; b < 256; b++) { uint16_t c = count[b]; count[b] = (uint16_t)sum; sum += c; }
   for (uint32_t j = 0; j < n; j++) {
-    uint16_t i = idx_b[j];
-    idx_a[count[table[i].key >> 8]++] = i;
+    uint16_t i = idx_tmp[j];
+    render_order[count[t[i].key >> 8]++] = i;
   }
 }
 
-/* ---- raster -------------------------------------------------------------- */
+/* ---- strip --------------------------------------------------------------- */
 
-/* Moves one channel of the running-average colour toward the splat colour
- * by weight w / den, rounding half away from zero. */
-static int blend_channel(int cur, int target, int w, int den, int max) {
-  int num = (target - cur) * w;
-  int step = (abs(num) + den / 2) / den;
-  cur += num < 0 ? -step : step;
-  return cur < 0 ? 0 : cur > max ? max : cur;
-}
-
-/* Draws render rows [y0, y0 + h) into px, with row stride rw. */
+/* Clears the strip, runs the selected raster variant, then finalises: the
+ * strip holds the average colour, scaled here by coverage. */
 static void draw_strip(uint16_t *px, int y0, int h, void *ctx) {
   (void)ctx;
-  const int npx = rw * h;
+  const int npx = render_w * h;
   memset(px, 0, sizeof(uint16_t) * (size_t)npx);
-  memset(tbuf, 255, (size_t)npx);
-  const int y1 = y0 + h;
-
-  for (uint32_t n = 0; n < table_len; n++) {
-    const vis_t *e = &table[idx_a[n]];
-    const float uq = e->x16 * (1.0f / 16.0f), vq = e->y16 * (1.0f / 16.0f);
-    const int r = e->radius;
-    int ry0 = imax(imax(0, (int)floorf(vq - r)), y0);
-    int ry1 = imin(imin(rh, (int)ceilf(vq + r) + 1), y1);
-    if (ry0 >= ry1) continue;
-    int rx0 = imax(0, (int)floorf(uq - r));
-    int rx1 = imin(rw, (int)ceilf(uq + r) + 1);
-    d_overlaps++;
-    d_px_bbox += (uint32_t)((rx1 - rx0) * (ry1 - ry0));
-
-    const float ca = bf16_decode(e->conic[0]);
-    const float cb = bf16_decode(e->conic[1]);
-    const float cc = bf16_decode(e->conic[2]);
-    const unsigned op = e->opacity;
-    const int sr = e->rgb565 >> 11, sg = (e->rgb565 >> 5) & 63, sb = e->rgb565 & 31;
-    uint32_t saturated = 0, contribs = 0;
-
-    for (int py = ry0; py < ry1; py++) {
-      const float dy = (float)py + 0.5f - vq;
-      uint16_t *row = px + (py - y0) * rw;
-      uint8_t *trow = tbuf + (py - y0) * rw;
-      for (int x = rx0; x < rx1; x++) {
-        unsigned t8 = trow[x];
-        if (t8 <= T_STOP) { saturated++; continue; }
-        const float dx = (float)x + 0.5f - uq;
-        float d = ca * dx * dx + 2.0f * cb * dx * dy + cc * dy * dy;
-        if (d < 0.0f) d = 0.0f;
-        const float fi = d * LUT_SCALE;
-        if (!(fi < (float)EXP_LUT_SIZE)) continue;
-        unsigned a8 = (op * EXP_LUT[(int)fi] + 127u) / 255u;
-        if (a8 > A_MAX) a8 = A_MAX;
-        if (a8 == 0) continue;
-
-        contribs++;
-        const int w = (int)(a8 * t8);
-        const unsigned tn = (t8 * (255u - a8) + 127u) / 255u;
-        const int den = 255 * imax(255 - (int)tn, 1);
-        const uint16_t p = row[x];
-        const int r5 = blend_channel(p >> 11, sr, w, den, 31);
-        const int g6 = blend_channel((p >> 5) & 63, sg, w, den, 63);
-        const int b5 = blend_channel(p & 31, sb, w, den, 31);
-        row[x] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
-        trow[x] = (uint8_t)tn;
-      }
-    }
-    d_px_saturated += saturated;
-    d_contribs += contribs;
-  }
-
-  /* Finalise: the strip holds the average colour; scale it by coverage. */
+  memset(render_tbuf, 255, (size_t)npx);
+  variants[variant].fn(px, y0, h);
+  uint32_t terminated = 0;
   for (int i = 0; i < npx; i++) {
-    const unsigned t8 = tbuf[i];
-    if (t8 <= T_STOP) d_px_terminated++;
+    const unsigned t8 = render_tbuf[i];
+    terminated += t8 <= T_STOP;
     const unsigned o = 255u - t8, p = px[i];
-    const unsigned r5 = ((p >> 11) * o + 127u) / 255u;
-    const unsigned g6 = (((p >> 5) & 63u) * o + 127u) / 255u;
-    const unsigned b5 = ((p & 31u) * o + 127u) / 255u;
+    const unsigned r5 = div255((p >> 11) * o + 127u);
+    const unsigned g6 = div255(((p >> 5) & 63u) * o + 127u);
+    const unsigned b5 = div255((p & 31u) * o + 127u);
     px[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
   }
+  render_diag.px_terminated += terminated;
 }
 
 /* ---- frame --------------------------------------------------------------- */
@@ -341,15 +296,15 @@ void render_frame(const render_camera_t *rc, int scale, render_stats_t *stats) {
   render_stats_t st = {0};
   if (!scene) return;
   if (scale != 2) scale = 1;
-  rw = SCREEN_W / scale;
-  rh = SCREEN_H / scale;
-  d_overlaps = d_px_bbox = d_px_saturated = d_contribs = d_px_terminated = 0;
+  render_w = SCREEN_W / scale;
+  render_h = SCREEN_H / scale;
+  memset(&render_diag, 0, sizeof(render_diag));
 
   uint32_t t0 = platform_ticks();
   cam_t c;
   make_camera(rc, &c);
   st.bbox_area = project(&c, &st.dropped);
-  st.visible = table_len;
+  st.visible = render_table_len;
   uint32_t t1 = platform_ticks();
   sort_table();
   uint32_t t2 = platform_ticks();
@@ -360,10 +315,10 @@ void render_frame(const render_camera_t *rc, int scale, render_stats_t *stats) {
   st.us_sort = ticks_to_us(t2 - t1);
   st.us_raster = ticks_to_us(t3 - t2 - push);
   st.us_push = ticks_to_us(push);
-  st.overlaps = d_overlaps;
-  st.px_bbox = d_px_bbox;
-  st.px_saturated = d_px_saturated;
-  st.contribs = d_contribs;
-  st.px_terminated = d_px_terminated;
+  st.overlaps = render_diag.overlaps;
+  st.px_evaluated = render_diag.px_evaluated;
+  st.px_saturated = render_diag.px_saturated;
+  st.contribs = render_diag.contribs;
+  st.px_terminated = render_diag.px_terminated;
   if (stats) *stats = st;
 }

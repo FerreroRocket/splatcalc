@@ -39,3 +39,7 @@ uint32_t strip_render_frame(strip_draw_fn draw, void *ctx, int scale) {
 const uint16_t *strip_buffer(void) {
   return strip_buf;
 }
+
+uint16_t *strip_scratch(void) {
+  return strip_buf;
+}

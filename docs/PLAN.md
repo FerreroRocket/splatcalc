@@ -33,7 +33,7 @@ output, and a commit. See `CLAUDE.md`.
 
   Both use 118,413 B of static RAM.
 
-## 5. Interactive orbit (built, awaiting device check)
+## 5. Interactive orbit (done)
 - Radix sort only. Scene format v2 has no direction tables; the visible table
   is 4320 entries.
 - Arrows control yaw and pitch, + / - zoom, and OK resets. Motion is scaled by
@@ -44,7 +44,19 @@ output, and a commit. See `CLAUDE.md`.
 - The bench shows raster diagnostics: overlaps, bbox px, contributions,
   terminated px, ns/px, bbox area, and buffer addresses.
 
-## 6. 5–10 fps
-- Profile on device and optimise: fixed point where it helps, culling per
-  strip, and tile/strip binning.
+## 6. Raster performance (built, awaiting device bench)
+- Raster variants can be switched at runtime (Var key), and the bench measures
+  them all in one run: base, cutoff, spans, fixed, skip and blocks, plus
+  blocks-ram on request. See the README.
+- Microbenchmarks: ALU, strip RMW, stack RMW, and flash reads.
+- Desktop, mean over 6 poses at full resolution: pixels evaluated per frame
+  drop from 1.35 M (base) to 0.50 M (spans) and 0.37 M (blocks).
+  - Every variant scores at least 60 dB against the goldens.
+  - On x86, `fixed` is the fastest at about 2x base. The skip variants' extra
+    checks cost more there than they save.
+  - The M7 numbers decide which variant becomes the default.
+- `cutoff` alone changes nothing in this scene. With the LUT ending at d = 9,
+  alpha only rounds to 0 there for opacity < 43/255.
+- Next: per-strip binning (projection appends each splat to the strips it
+  touches) and fixed-point projection, then decide based on the device bench.
 - Baseline frame time is 9-10ms, for an empty scene

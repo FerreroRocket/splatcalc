@@ -29,7 +29,7 @@ typedef struct {
   uint32_t us_push;       /* platform_push_strip(), including 2x upscaling */
   /* Raster diagnostics. */
   uint32_t overlaps;      /* (splat, strip) pairs whose rows intersect */
-  uint32_t px_bbox;       /* pixels inside splat bboxes, summed over strips (evaluated) */
+  uint32_t px_evaluated;  /* pixels the raster inner loop visited, summed over strips */
   uint32_t px_saturated;  /* of those, skipped because the pixel had already terminated */
   uint32_t contribs;      /* blends with alpha >= 1/255 */
   uint32_t px_terminated; /* render pixels that reached T < 0.02 */
@@ -56,6 +56,13 @@ const char *render_scene_status_text(render_scene_status_t status);
  * scale 2 = half resolution (160x120, focal length halved), pixel-doubled
  * when pushed. stats may be NULL. */
 void render_frame(const render_camera_t *cam, int scale, render_stats_t *stats);
+
+/* Raster variants (stage 6), selectable at runtime. */
+int render_variant_count(void);
+const char *render_variant_name(int v);
+bool render_variant_in_bench(int v);  /* false for opt-in variants that may fault */
+int render_get_variant(void);
+void render_set_variant(int v);
 
 /* Addresses of the big RAM buffers, to see which SRAM region they are in. */
 typedef struct {

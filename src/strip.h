@@ -22,6 +22,8 @@ uint32_t strip_render_frame(strip_draw_fn draw, void *ctx, int scale);
 
 /* The strip buffer, for diagnostics only. */
 const uint16_t *strip_buffer(void);
+/* The strip buffer as scratch memory (microbenchmarks). Never during a frame. */
+uint16_t *strip_scratch(void);
 
 static inline uint16_t rgb565(unsigned r8, unsigned g8, unsigned b8) {
   return (uint16_t)(((r8 & 0xF8u) << 8) | ((g8 & 0xFCu) << 3) | (b8 >> 3));

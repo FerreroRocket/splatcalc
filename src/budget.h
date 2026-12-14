@@ -24,18 +24,19 @@
  * RENDER_ENTRY_BYTES + 2 * 2 = 20 bytes. RENDER_TABLE_MAX is as large as
  * the budget allows (the hard maximum is 4326; 4320 is kept as a round number). */
 #define RENDER_ENTRY_BYTES 16
-#define RENDER_TABLE_MAX   4320 /* visible splats per frame; the rest are dropped */
+#define RENDER_TABLE_MAX   4224 /* visible splats per frame; the rest are dropped */
 
 /* ---- Budget table (bytes) ------------------------------------------- */
 /* name                    size                                 owner                          */
 #define BUDGET_STRIP_BUF   (SCREEN_W * STRIP_H * 2)             /* strip.c: RGB565 strip, 25600 */
-#define BUDGET_SPLAT_TABLE (RENDER_TABLE_MAX * RENDER_ENTRY_BYTES) /* render.c: visible table, 69120 */
-#define BUDGET_SORT_INDEX  (2 * RENDER_TABLE_MAX * 2)           /* render.c: 2 x u16 index, 17280 */
+#define BUDGET_SPLAT_TABLE (RENDER_TABLE_MAX * RENDER_ENTRY_BYTES) /* render.c: visible table, 67584 */
+#define BUDGET_SORT_INDEX  (2 * RENDER_TABLE_MAX * 2)           /* render.c: 2 x u16 index, 16896 */
 #define BUDGET_TRANSMIT    (SCREEN_W * STRIP_H)                 /* render.c: u8 T per strip px, 12800 */
+#define BUDGET_RAM_CODE    1920  /* raster.c: raster_blocks_ram in .data (checked by make) */
 #define BUDGET_MISC        (2 * 1024)                           /* small statics, libc, app state */
 #define BUDGET_STACK       (16 * 1024)                          /* reserve for the call stack     */
 
-#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_SPLAT_TABLE + BUDGET_SORT_INDEX + \
+#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_RAM_CODE + BUDGET_SPLAT_TABLE + BUDGET_SORT_INDEX + \
                              BUDGET_TRANSMIT + BUDGET_MISC)
 #define BUDGET_TOTAL        (BUDGET_STATIC_TOTAL + BUDGET_STACK)
 

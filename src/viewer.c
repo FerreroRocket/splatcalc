@@ -1,4 +1,4 @@
-/* Stage 5 viewer: interactive orbit, bench and raster diagnostics.
+/* Viewer: interactive orbit, raster variants, bench and diagnostics.
  * Platform-agnostic. Status text and screens go through platform_text() /
  * platform_fill(), and only after a frame is complete (CLAUDE.md rule 3). */
 #include "viewer.h"
@@ -8,10 +8,12 @@
 #include <string.h>
 
 #include "cameras.h"
+#include "microbench.h"
 #include "platform.h"
 #include "render.h"
 
-#define BENCH_RUNS   10
+#define BENCH_RUNS   4      /* frames per pose per variant */
+#define MAX_VARIANTS 8
 #define YAW_RATE     90.0f  /* degrees per second */
 #define PITCH_RATE   60.0f
 #define ZOOM_RATE    0.8f   /* distance *= exp(-+ZOOM_RATE * seconds) */
@@ -26,6 +28,7 @@
 #define BLACK  0x0000
 #define YELLOW 0xFFE0
 #define RED    0xF800
+#define GREEN  0x07E0
 
 /* ---- tiny string builder (no printf: keeps the binary small) -------------- */
 
@@ -110,83 +113,127 @@ static uint32_t draw_frame(const orbit_t *o, int scale, render_stats_t *st) {
   return platform_millis() - t0;
 }
 
-/* fps / ms readout in the top-right corner. */
+/* fps / ms / raster variant readout in the top-right corner. */
 static void draw_readout(uint32_t frame_ms, int scale) {
   line_t l = {.len = 0};
   uint32_t ms = frame_ms ? frame_ms : 1;
   put_tenths_w(&l, (10000u + ms / 2) / ms, 1);
   put_s(&l, " fps ");
   put_u(&l, frame_ms);
-  put_s(&l, scale == 2 ? " ms lo" : " ms");
+  put_s(&l, scale == 2 ? " ms lo " : " ms ");
+  put_s(&l, render_variant_name(render_get_variant()));
   platform_text(SCREEN_W - l.len * PLATFORM_TEXT_W, 0, l.buf, YELLOW, BLACK);
 }
 
 /* ---- bench ---------------------------------------------------------------- */
 
 typedef struct {
-  uint32_t us[5];     /* project, sort, raster, push, total */
-  render_stats_t last;
-} bench_row_t;
+  uint32_t raster_us[CAMERA_POSE_COUNT]; /* sums over BENCH_RUNS */
+  uint32_t total_us;                      /* sum over poses and runs */
+  uint32_t px_evaluated;                  /* sum over poses (one run each) */
+} variant_row_t;
 
-static void run_bench(void) {
-  static bench_row_t rows[CAMERA_POSE_COUNT]; /* static: keeps the stack small */
+static bool bench_variant(int v) {
+  /* Opt-in variants (code in RAM, may fault) run only when selected. */
+  return render_variant_in_bench(v) || v == render_get_variant();
+}
+
+/* Microbenchmarks, then every bench variant x every pose x BENCH_RUNS.
+ * The results fit one screen (17 text rows). */
+static void run_bench(const uint8_t *scene, size_t size) {
+  static variant_row_t rows[MAX_VARIANTS]; /* static: keeps the stack small */
   memset(rows, 0, sizeof(rows));
-  for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
-    orbit_t o = pose_orbit(p);
-    for (int r = 0; r < BENCH_RUNS; r++) {
-      render_stats_t st;
-      draw_frame(&o, 1, &st);
-      rows[p].us[0] += st.us_project;
-      rows[p].us[1] += st.us_sort;
-      rows[p].us[2] += st.us_raster;
-      rows[p].us[3] += st.us_push;
-      rows[p].us[4] += st.us_project + st.us_sort + st.us_raster + st.us_push;
-      rows[p].last = st; /* the diagnostics are the same for every run */
+  platform_fill(BLACK);
+  platform_text(0, 0, "bench: microbenchmarks...", YELLOW, BLACK);
+  microbench_t mb;
+  microbench_run(scene, size, &mb);
+
+  const int saved = render_get_variant();
+  const int nv = render_variant_count() < MAX_VARIANTS ? render_variant_count() : MAX_VARIANTS;
+  uint32_t proj = 0, sort = 0, push = 0, frames = 0;
+  for (int v = 0; v < nv; v++) {
+    if (!bench_variant(v)) continue;
+    render_set_variant(v);
+    for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
+      orbit_t o = pose_orbit(p);
+      for (int r = 0; r < BENCH_RUNS; r++) {
+        render_stats_t st;
+        draw_frame(&o, 1, &st);
+        rows[v].raster_us[p] += st.us_raster;
+        rows[v].total_us += st.us_project + st.us_sort + st.us_raster + st.us_push;
+        if (r == 0) rows[v].px_evaluated += st.px_evaluated;
+        proj += st.us_project;
+        sort += st.us_sort;
+        push += st.us_push;
+        frames++;
+      }
     }
   }
+  render_set_variant(saved);
 
   platform_fill(BLACK);
+  int row = 0;
   line_t l = {.len = 0};
-  put_s(&l, "pose       proj  sort  rast  push total");
-  platform_text(0, text_row(0), l.buf, YELLOW, BLACK);
-  uint32_t all = 0;
-  for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
-    line_reset(&l);
-    put_s(&l, CAMERA_POSES[p].name);
-    pad_to(&l, 9);
-    for (int s = 0; s < 5; s++) put_ms_w(&l, rows[p].us[s] / BENCH_RUNS, 6);
-    platform_text(0, text_row(1 + p), l.buf, WHITE, BLACK);
-    all += rows[p].us[4];
-  }
-  uint32_t mean_us = all / (BENCH_RUNS * CAMERA_POSE_COUNT);
-  line_reset(&l);
-  put_s(&l, "mean");
-  put_ms_w(&l, mean_us, 6);
-  put_s(&l, " ms =");
-  put_tenths_w(&l, mean_us ? (10000000u + mean_us / 2) / mean_us : 0, 5);
-  put_s(&l, " fps, ms timer x");
-  put_u(&l, BENCH_RUNS);
-  platform_text(0, text_row(7), l.buf, WHITE, BLACK);
+  put_s(&l, "ns/it alu");
+  put_tenths_w(&l, mb.alu, 5);
+  put_s(&l, " strip");
+  put_tenths_w(&l, mb.strip, 5);
+  put_s(&l, " stk");
+  put_tenths_w(&l, mb.stack, 5);
+  put_s(&l, " flash");
+  put_tenths_w(&l, mb.flash, 5);
+  platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
 
-  /* Raster diagnostics. bbox = pixels evaluated (inside bboxes, per strip),
-   * cont = contributions (alpha >= 1/255), term = % of pixels early-terminated,
-   * ns/px = raster time per pixel evaluated, area = mean bbox px per splat. */
+  /* One line per variant: raster ms per pose, kpx evaluated per frame,
+   * ns per evaluated pixel. */
   line_reset(&l);
-  put_s(&l, "#  vis  ovlp bboxK contK term% ns/px area");
-  platform_text(0, text_row(8), l.buf, YELLOW, BLACK);
+  put_s(&l, "rast ms");
   for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
-    const render_stats_t *st = &rows[p].last;
-    uint32_t raster_ns = rows[p].us[2] / BENCH_RUNS * 1000u;
+    char name[4];
+    int i = 0;
+    for (; i < 3 && CAMERA_POSES[p].name[i]; i++) name[i] = CAMERA_POSES[p].name[i];
+    name[i] = '\0';
+    pad_to(&l, l.len + 4 - i);
+    put_s(&l, name);
+  }
+  put_s(&l, "  kpx ns/px");
+  platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
+  int best = -1;
+  for (int v = 0; v < nv; v++) {
+    if (!bench_variant(v)) continue;
+    uint32_t raster = 0;
+    for (int p = 0; p < CAMERA_POSE_COUNT; p++) raster += rows[v].raster_us[p];
+    const uint32_t px = rows[v].px_evaluated; /* one run per pose */
     line_reset(&l);
-    put_u(&l, (uint32_t)p + 1);
-    put_u_w(&l, st->visible, 6);
-    put_u_w(&l, st->overlaps, 6);
-    put_u_w(&l, (st->px_bbox + 500) / 1000, 6);
-    put_u_w(&l, (st->contribs + 500) / 1000, 6);
-    put_u_w(&l, (st->px_terminated * 100u + SCREEN_W * SCREEN_H / 2) / (SCREEN_W * SCREEN_H), 5);
-    put_u_w(&l, st->px_bbox ? raster_ns / st->px_bbox : 0, 6);
-    put_u_w(&l, st->visible ? st->bbox_area / st->visible : 0, 5);
-    platform_text(0, text_row(9 + p), l.buf, WHITE, BLACK);
+    put_s(&l, render_variant_name(v));
+    pad_to(&l, 7);
+    for (int p = 0; p < CAMERA_POSE_COUNT; p++)
+      put_u_w(&l, (rows[v].raster_us[p] / BENCH_RUNS + 500) / 1000, 4);
+    put_u_w(&l, (px / CAMERA_POSE_COUNT + 500) / 1000, 5);
+    put_tenths_w(&l, px ? (uint32_t)((uint64_t)raster * 10000u / BENCH_RUNS / px) : 0, 6);
+    platform_text(0, text_row(row++), l.buf, v == saved ? GREEN : WHITE, BLACK);
+    if (best < 0 || rows[v].total_us < rows[best].total_us) best = v;
+  }
+
+  line_reset(&l);
+  put_s(&l, "+ proj");
+  put_ms_w(&l, frames ? proj / frames : 0, 5);
+  put_s(&l, " sort");
+  put_ms_w(&l, frames ? sort / frames : 0, 5);
+  put_s(&l, " push");
+  put_ms_w(&l, frames ? push / frames : 0, 5);
+  put_s(&l, " ms/frame");
+  platform_text(0, text_row(row++), l.buf, WHITE, BLACK);
+  if (best >= 0) {
+    const uint32_t frame_us = rows[best].total_us / (CAMERA_POSE_COUNT * BENCH_RUNS);
+    line_reset(&l);
+    put_s(&l, "best ");
+    put_s(&l, render_variant_name(best));
+    put_ms_w(&l, frame_us, 7);
+    put_s(&l, " ms/frame");
+    put_tenths_w(&l, frame_us ? (10000000u + frame_us / 2) / frame_us : 0, 6);
+    put_s(&l, " fps");
+    platform_text(0, text_row(row++), l.buf, GREEN, BLACK);
   }
 
   render_buffers_t b;
@@ -196,13 +243,19 @@ static void run_bench(void) {
   put_hex(&l, (uintptr_t)b.table);
   put_s(&l, " index ");
   put_hex(&l, (uintptr_t)b.index);
-  platform_text(0, text_row(15), l.buf, WHITE, BLACK);
+  platform_text(0, text_row(row++), l.buf, WHITE, BLACK);
   line_reset(&l);
   put_s(&l, "tbuf  ");
   put_hex(&l, (uintptr_t)b.tbuf);
   put_s(&l, " strip ");
   put_hex(&l, (uintptr_t)b.strip);
-  platform_text(0, text_row(16), l.buf, WHITE, BLACK);
+  platform_text(0, text_row(row++), l.buf, WHITE, BLACK);
+  line_reset(&l);
+  put_s(&l, "code  ");
+  put_hex(&l, (uintptr_t)&run_bench);
+  put_s(&l, " stack ");
+  put_hex(&l, (uintptr_t)&l);
+  platform_text(0, text_row(row++), l.buf, WHITE, BLACK);
 }
 
 /* ---- error screen ------------------------------------------------------- */
@@ -267,8 +320,13 @@ void viewer_run(const uint8_t *scene, size_t size) {
         full_pending = true;
       }
     }
+    if (down & PKEY_VAR) {
+      render_set_variant((render_get_variant() + 1) % render_variant_count());
+      readout = true;
+      full_pending = true;
+    }
     if (down & PKEY_0) {
-      run_bench();
+      run_bench(scene, size);
       moving = false;
       full_pending = false; /* keep the bench table on screen until the camera changes */
       continue;
@@ -306,7 +364,7 @@ void viewer_run(const uint8_t *scene, size_t size) {
       if (readout) draw_readout(frame_ms, 1);
       if (hint) {
         platform_text(0, SCREEN_H - PLATFORM_TEXT_H,
-                      "arrows/+-:move OK:reset 1-6 0:bench EXE:fps", YELLOW, BLACK);
+                      "arrows+-:move OK:reset 0:bench Var:raster", YELLOW, BLACK);
       }
       continue;
     }
