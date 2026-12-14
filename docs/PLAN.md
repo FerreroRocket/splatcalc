@@ -20,9 +20,18 @@ output, and a commit. See `CLAUDE.md`.
 - Platform-agnostic C splat rasteriser running through the strip renderer.
 - The desktop build matches the numpy goldens within a stated tolerance.
 
-## 4. Static frame on device
+## 4. Static frame on device (built, awaiting device check)
 - Converted scene embedded in flash. One correct frame on the calculator
   within the RAM budget.
+- The scene is installed as NWA external data and read in place. Keys 1-6 pick
+  a pose, 0 runs the bench, and EXE tries the DWT cycle counter.
+- Sort experiment, `SORT=insertion|radix`:
+  - insertion: the nearest stored order, refined by in-place insertion sort
+    (5000-entry table).
+  - radix: file order with an LSD radix sort, 2 x 8 bits, over u16 index arrays
+    (4000-entry table plus 2 x 8 KB).
+
+  Both use 118,413 B of static RAM.
 
 ## 5. Interactive orbit
 - Arrow keys orbit the camera and pick the nearest precomputed sort order.

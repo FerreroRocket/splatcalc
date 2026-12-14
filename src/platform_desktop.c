@@ -67,11 +67,28 @@ uint32_t platform_millis(void) {
   return 0; /* frozen, so the output is deterministic */
 }
 
-uint32_t platform_micros(void) {
+uint32_t platform_ticks(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint32_t)((uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u);
 }
+
+uint32_t platform_ticks_per_ms(void) { return 1000u; }
+const char *platform_timer_name(void) { return "monotonic us"; }
+bool platform_try_cycle_counter(void) { return false; }
+
+void platform_sleep_ms(uint32_t ms) {
+  struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+  nanosleep(&ts, NULL);
+}
+
+/* The desktop has no keyboard or status UI: the viewer is device-only, but it
+ * is still built here to prove it is platform-agnostic. */
+uint32_t platform_keys(void) { return PKEY_BACK; }
+void platform_text(int x, int y, const char *text, uint16_t fg, uint16_t bg) {
+  (void)x; (void)y; (void)text; (void)fg; (void)bg;
+}
+void platform_fill(uint16_t color) { (void)color; }
 
 bool platform_exit_requested(void) {
   return frames_done >= 1;
@@ -106,12 +123,20 @@ static int render_main(int argc, char *argv[]) {
   }
   if (!scene_path) die("--scene is required");
   size_t n = load_scene(scene_path);
-  if (!render_set_scene(flash_stub, n)) die("invalid scene file");
+  size_t expected = 0;
+  render_scene_status_t status = render_set_scene(flash_stub, n, &expected);
+  if (status != RENDER_SCENE_OK) {
+    fprintf(stderr, "splatcalc_desktop: %s (size %zu, header expects %zu)\n",
+            render_scene_status_text(status), n, expected);
+    return 1;
+  }
   render_stats_t st;
   render_frame(&cam, &st);
-  printf("stats dir=%u visible=%u dropped=%u moves=%u project_us=%u sort_us=%u raster_us=%u\n",
-         (unsigned)st.dir, (unsigned)st.visible, (unsigned)st.dropped, (unsigned)st.sort_moves,
-         (unsigned)st.us_project, (unsigned)st.us_sort, (unsigned)st.us_raster);
+  printf("stats sort=%s dir=%d visible=%u dropped=%u moves=%u project_us=%u sort_us=%u"
+         " raster_us=%u push_us=%u\n",
+         render_sort_name(), st.dir == RENDER_NO_DIR ? -1 : (int)st.dir, (unsigned)st.visible,
+         (unsigned)st.dropped, (unsigned)st.sort_moves, (unsigned)st.us_project,
+         (unsigned)st.us_sort, (unsigned)st.us_raster, (unsigned)st.us_push);
   return 0;
 }
 

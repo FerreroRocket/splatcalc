@@ -37,6 +37,15 @@ static uint8_t tbuf[SCREEN_W * STRIP_H];
 static_assert(sizeof(table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
 static_assert(sizeof(tbuf) == BUDGET_TRANSMIT, "tbuf must match budget.h");
 
+#if SORT_RADIX
+/* Ping-pong index arrays. After sorting, sorted_idx[n] is the n-th entry front to back. */
+static uint16_t idx_a[RENDER_TABLE_MAX], idx_b[RENDER_TABLE_MAX];
+static_assert(sizeof(idx_a) + sizeof(idx_b) == BUDGET_SORT_INDEX, "index arrays must match budget.h");
+#define SORTED(n) (&table[idx_a[n]])
+#else
+#define SORTED(n) (&table[n])
+#endif
+
 static const splt_header_t *scene;
 static uint32_t table_len;
 
@@ -58,13 +67,39 @@ static float bf16_decode(uint16_t h) {
 static int imin(int a, int b) { return a < b ? a : b; }
 static int imax(int a, int b) { return a > b ? a : b; }
 
-bool render_set_scene(const uint8_t *data, size_t size) {
-  const splt_header_t *h = (const splt_header_t *)data;
-  if (!data || ((uintptr_t)data & 3u) || size < sizeof(*h)) return false;
-  if (memcmp(h->magic, SPLT_MAGIC, 4) != 0 || h->version != SPLT_VERSION) return false;
-  if (h->count == 0 || h->num_dirs == 0 || splt_file_size(h) != size) return false;
-  scene = h;
-  return true;
+render_scene_status_t render_set_scene(const uint8_t *data, size_t size, size_t *expected_size) {
+  splt_header_t h; /* stack copy of the 40-byte header, so a misaligned scene can be reported */
+  if (expected_size) *expected_size = 0;
+  scene = NULL;
+  if (!data || size == 0) return RENDER_SCENE_MISSING;
+  if (size < sizeof(h)) return RENDER_SCENE_TOO_SMALL;
+  memcpy(&h, data, sizeof(h));
+  if (memcmp(h.magic, SPLT_MAGIC, 4) != 0) return RENDER_SCENE_BAD_MAGIC;
+  if (h.version != SPLT_VERSION) return RENDER_SCENE_BAD_VERSION;
+  if (h.count == 0 || h.num_dirs == 0) return RENDER_SCENE_EMPTY;
+  if (expected_size) *expected_size = splt_file_size(&h);
+  if (splt_file_size(&h) != size) return RENDER_SCENE_BAD_SIZE;
+  if ((uintptr_t)data & 3u) return RENDER_SCENE_MISALIGNED;
+  scene = (const splt_header_t *)data;
+  return RENDER_SCENE_OK;
+}
+
+const char *render_scene_status_text(render_scene_status_t status) {
+  switch (status) {
+    case RENDER_SCENE_OK: return "ok";
+    case RENDER_SCENE_MISSING: return "no scene data";
+    case RENDER_SCENE_MISALIGNED: return "scene data not 4-byte aligned";
+    case RENDER_SCENE_TOO_SMALL: return "scene data shorter than header";
+    case RENDER_SCENE_BAD_MAGIC: return "bad magic (not a SPLT file)";
+    case RENDER_SCENE_BAD_VERSION: return "unsupported scene version";
+    case RENDER_SCENE_EMPTY: return "scene has no splats or dirs";
+    case RENDER_SCENE_BAD_SIZE: return "scene size does not match header";
+  }
+  return "unknown error";
+}
+
+const char *render_sort_name(void) {
+  return SORT_RADIX ? "radix" : "insertion";
 }
 
 /* ---- camera ------------------------------------------------------------- */
@@ -120,9 +155,11 @@ static unsigned nearest_dir(const float fwd[3]) {
 
 /* ---- projection ---------------------------------------------------------- */
 
+/* Walks the splats in the stored order for dir, or in file order when
+ * dir == RENDER_NO_DIR (radix variant). */
 static void project(const cam_t *c, unsigned dir, uint32_t *dropped) {
   const splt_splat_t *splats = splt_splats(scene);
-  const uint16_t *order = splt_order(scene, dir);
+  const uint16_t *order = dir == RENDER_NO_DIR ? NULL : splt_order(scene, dir);
   float center[3], hq[3];
   for (int i = 0; i < 3; i++) {
     center[i] = 0.5f * (scene->bbox_min[i] + scene->bbox_max[i]);
@@ -135,7 +172,7 @@ static void project(const cam_t *c, unsigned dir, uint32_t *dropped) {
   table_len = 0;
   *dropped = 0;
   for (unsigned n = 0; n < scene->count; n++) {
-    const splt_splat_t *s = &splats[order[n]];
+    const splt_splat_t *s = &splats[order ? order[n] : n];
     if ((s->opacity * lut0 + 127u) / 255u == 0) continue;
 
     float d[3], t[3];
@@ -196,6 +233,27 @@ static void project(const cam_t *c, unsigned dir, uint32_t *dropped) {
   }
 }
 
+#if SORT_RADIX
+/* Stable LSD radix sort of the keys, 2 x 8 bits, into idx_a. Returns index writes. */
+static uint32_t sort_table(void) {
+  uint16_t count[256];
+  const uint32_t n = table_len;
+  /* Pass 1: low byte, from the identity order into idx_b. */
+  memset(count, 0, sizeof(count));
+  for (uint32_t i = 0; i < n; i++) count[table[i].key & 0xFFu]++;
+  for (uint32_t b = 0, sum = 0; b < 256; b++) { uint16_t c = count[b]; count[b] = (uint16_t)sum; sum += c; }
+  for (uint32_t i = 0; i < n; i++) idx_b[count[table[i].key & 0xFFu]++] = (uint16_t)i;
+  /* Pass 2: high byte, idx_b into idx_a. */
+  memset(count, 0, sizeof(count));
+  for (uint32_t i = 0; i < n; i++) count[table[i].key >> 8]++;
+  for (uint32_t b = 0, sum = 0; b < 256; b++) { uint16_t c = count[b]; count[b] = (uint16_t)sum; sum += c; }
+  for (uint32_t j = 0; j < n; j++) {
+    uint16_t i = idx_b[j];
+    idx_a[count[table[i].key >> 8]++] = i;
+  }
+  return 2 * n;
+}
+#else
 /* Stable insertion sort by key (front to back). Returns element shifts. */
 static uint32_t sort_table(void) {
   uint32_t moves = 0;
@@ -211,6 +269,7 @@ static uint32_t sort_table(void) {
   }
   return moves;
 }
+#endif
 
 /* ---- raster -------------------------------------------------------------- */
 
@@ -230,7 +289,7 @@ static void draw_strip(uint16_t *px, int y0, int h, void *ctx) {
   const int y1 = y0 + h;
 
   for (uint32_t n = 0; n < table_len; n++) {
-    const vis_t *e = &table[n];
+    const vis_t *e = SORTED(n);
     const float uq = e->x16 * (1.0f / 16.0f), vq = e->y16 * (1.0f / 16.0f);
     const int r = e->radius;
     int ry0 = imax(imax(0, (int)floorf(vq - r)), y0);
@@ -286,24 +345,29 @@ static void draw_strip(uint16_t *px, int y0, int h, void *ctx) {
 
 /* ---- frame --------------------------------------------------------------- */
 
+static uint32_t ticks_to_us(uint32_t ticks) {
+  return (uint32_t)((uint64_t)ticks * 1000u / platform_ticks_per_ms());
+}
+
 void render_frame(const render_camera_t *rc, render_stats_t *stats) {
   render_stats_t st = {0};
   if (!scene) return;
 
-  uint32_t t0 = platform_micros();
+  uint32_t t0 = platform_ticks();
   cam_t c;
   make_camera(rc, &c);
-  st.dir = nearest_dir(c.W[2]);
+  st.dir = SORT_RADIX ? RENDER_NO_DIR : nearest_dir(c.W[2]);
   project(&c, st.dir, &st.dropped);
   st.visible = table_len;
-  uint32_t t1 = platform_micros();
+  uint32_t t1 = platform_ticks();
   st.sort_moves = sort_table();
-  uint32_t t2 = platform_micros();
-  strip_render_frame(draw_strip, NULL);
-  uint32_t t3 = platform_micros();
+  uint32_t t2 = platform_ticks();
+  uint32_t push = strip_render_frame(draw_strip, NULL);
+  uint32_t t3 = platform_ticks();
 
-  st.us_project = t1 - t0;
-  st.us_sort = t2 - t1;
-  st.us_raster = t3 - t2;
+  st.us_project = ticks_to_us(t1 - t0);
+  st.us_sort = ticks_to_us(t2 - t1);
+  st.us_raster = ticks_to_us(t3 - t2 - push);
+  st.us_push = ticks_to_us(push);
   if (stats) *stats = st;
 }

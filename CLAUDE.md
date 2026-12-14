@@ -20,6 +20,9 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
    goes through the strip renderer (320x40 strips, `src/strip.c`), and each
    strip is pushed with `eadk_display_push_rect`. Do not draw text or shapes
    straight to the screen with EADK calls; draw them into the strip.
+   *Exception:* status UI (stats overlays, bench tables, error screens) may use
+   `platform_text()` / `platform_fill()` (EADK `draw_string` / `push_rect_uniform`),
+   but only after a frame is complete, and never as part of a rendered frame.
 4. **Platform-agnostic core.** Renderer and app code include only
    `src/platform.h`, never `eadk.h`. There are two backends:
    - `src/platform_eadk.c`: the device.
@@ -33,7 +36,8 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 
 ## Layout
 
-- `src/`: C sources: core, strip renderer, font, platform backends, budget, and `render.c`
+- `src/`: C sources: core, strip renderer, font, platform backends, budget, `viewer.c`
+  (the device UI), and `render.c`
   (the splat renderer, which follows `tools/splatlib.py` exactly; `exp_lut.h` is generated).
 - `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
   reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
@@ -45,13 +49,15 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 
 ## Commands
 
-- `make`: device build, giving `build/device/splatcalc.nwa`.
-- `make check`: link against the EADK symbols through `nwlink nwa-bin`, which catches unresolved calls.
+- `make`: both device variants, giving `target/splatcalc_{insertion,radix}.nwa`. Fails if
+  linked `.data + .bss` plus the stack reserve exceed 140 KB, or if the scene would
+  not be 4-byte aligned as external data. `make nwa SORT=radix` builds one variant.
+- `make check`: link against the EADK symbols (scene as external data) through `nwlink nwa-bin`.
 - `make desktop`: native build, which runs and writes `out/frame.ppm`.
-- `make test`: desktop build. Checks `hello.ppm` byte for byte, then
+- `make test`: for BOTH sort variants, the desktop build checks `hello.ppm` byte for byte, then
   `tools/check_render.py` renders all poses in C and needs >= 38 dB against `tests/golden/`.
 - `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
-- `make run`: install on a USB-connected calculator through `nwlink install-nwa`.
+- `make run SORT=...`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
 - `make headers`: compile headers not yet used by any .c file on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
   `.pydeps/` to PYTHONPATH when it exists).

@@ -36,7 +36,8 @@ def main():
     fov = str(cams.get("fov_y", 60.0))
     Path(args.out).mkdir(parents=True, exist_ok=True)
     print(f"{'pose':<10} {'PSNR dB':>8} {'dir':>4} {'visible':>8} {'dropped':>8} {'moves':>8}"
-          f" {'proj ms':>8} {'sort ms':>8} {'rast ms':>8}")
+          f" {'proj ms':>8} {'sort ms':>8} {'rast ms':>8} {'push ms':>8}")
+    sort_name = "?"
     for pose in cams["poses"]:
         out = Path(args.out) / f"{pose['name']}.ppm"
         cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--cam",
@@ -47,15 +48,17 @@ def main():
             ok = False
             continue
         line = next(l for l in res.stdout.splitlines() if l.startswith("stats "))
-        st = {k: int(v) for k, v in (kv.split("=") for kv in line.split()[1:])}
+        st = {k: (v if k == "sort" else int(v)) for k, v in (kv.split("=") for kv in line.split()[1:])}
+        sort_name = st["sort"]
         p = psnr(read_ppm(out), read_png(Path(args.golden) / f"{pose['name']}.png"))
         flag = "" if p >= args.min_psnr else "  < FAIL"
         ok &= p >= args.min_psnr
-        print(f"{pose['name']:<10} {p:>8.2f} {st['dir']:>4} {st['visible']:>8} {st['dropped']:>8}"
+        d = "-" if st["dir"] < 0 else st["dir"]
+        print(f"{pose['name']:<10} {p:>8.2f} {d:>4} {st['visible']:>8} {st['dropped']:>8}"
               f" {st['moves']:>8} {st['project_us'] / 1000:>8.2f} {st['sort_us'] / 1000:>8.2f}"
-              f" {st['raster_us'] / 1000:>8.2f}{flag}")
+              f" {st['raster_us'] / 1000:>8.2f} {st['push_us'] / 1000:>8.2f}{flag}")
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
-    print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden (min {args.min_psnr} dB)")
+    print(f"{'PASS' if ok else 'FAIL'}    C renderer, sort {sort_name}, vs tests/golden (min {args.min_psnr} dB)")
     return 0 if ok else 1
 
 

@@ -12,7 +12,8 @@
 /* px[(y - y0) * SCREEN_W + x] is the pixel at screen (x, y). */
 typedef void (*strip_draw_fn)(uint16_t *px, int y0, int height, void *ctx);
 
-void strip_render_frame(strip_draw_fn draw, void *ctx);
+/* Returns the platform_ticks() spent in platform_push_strip(). */
+uint32_t strip_render_frame(strip_draw_fn draw, void *ctx);
 
 static inline uint16_t rgb565(unsigned r8, unsigned g8, unsigned b8) {
   return (uint16_t)(((r8 & 0xF8u) << 8) | ((g8 & 0xFCu) << 3) | (b8 >> 3));
