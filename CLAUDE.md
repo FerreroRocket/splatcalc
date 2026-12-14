@@ -1,0 +1,48 @@
+# SplatCalc: project rules
+
+Gaussian splat viewer, built as a native NWA app for the NumWorks N0120
+(STM32H725 Cortex-M7 @ 550 MHz, single-precision FPU, 320x240 RGB565 LCD).
+
+Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus data.
+
+## Permanent rules
+
+1. **C only.** Build with the official NWA/EADK SDK through `nwlink`, following
+   numworks/epsilon-sample-app-c. Pin **`nwlink@0.0.19`** and use
+   **`eadk-cflags-device`** / `eadk-ldflags-device`. Do not vendor `eadk.h`;
+   it comes from nwlink.
+2. **No malloc and no heap.** Every buffer is static. The RAM budget table lives
+   in `src/budget.h` and is enforced with `static_assert`: the total must stay
+   **under 140 KB**, which leaves headroom below the ~149 KB limit. Each static
+   buffer must also `static_assert` that its `sizeof` matches its budget entry.
+   `make` also checks the linked `.data + .bss` against the same limit.
+3. **No full framebuffer, ever.** 320x240x2 = 150 KB does not fit. All drawing
+   goes through the strip renderer (320x40 strips, `src/strip.c`), and each
+   strip is pushed with `eadk_display_push_rect`. Do not draw text or shapes
+   straight to the screen with EADK calls; draw them into the strip.
+4. **Platform-agnostic core.** Renderer and app code include only
+   `src/platform.h`, never `eadk.h`. There are two backends:
+   - `src/platform_eadk.c`: the device.
+   - `src/platform_desktop.c`: native PC build that writes PPM files (no SDL),
+     used for golden-image tests.
+5. **Splat data is read-only in flash.** Access it through `const` pointers.
+   Never copy it to RAM.
+6. **Definition of done for each stage:** it builds clean with no warnings
+   (`make` and `make desktop`), the budget asserts pass, the desktop output has
+   been checked (`make test` against `tests/golden/`), and the work is committed.
+
+## Layout
+
+- `src/`: C sources (core, strip renderer, font, platform backends, budget).
+- `tools/`: Python tooling (the `.ply` converter comes in stage 2).
+- `assets/`: icon and, later, converted splat data.
+- `tests/golden/`: reference PPM frames from the desktop build.
+- `docs/PLAN.md`: milestones.
+
+## Commands
+
+- `make`: device build, giving `build/device/splatcalc.nwa`.
+- `make check`: link against the EADK symbols through `nwlink nwa-bin`, which catches unresolved calls.
+- `make desktop`: native build, which runs and writes `out/frame.ppm`.
+- `make test`: desktop build, then compare against `tests/golden/`.
+- `make run`: install on a USB-connected calculator through `nwlink install-nwa`.
