@@ -5,6 +5,8 @@
 #   make desktop   native build    -> out/frame.ppm
 #   make test      desktop frame compared with tests/golden/
 #   make run       install on a connected calculator
+#   make scene     generate the test .ply and convert it to assets/scene.bin
+#   make goldens   render tests/cameras.json poses into tests/golden/*.png (numpy)
 
 Q ?= @
 NWLINK     = npx --yes -- nwlink@0.0.19
@@ -91,13 +93,40 @@ $(DESK_BIN): $(DESKTOP_SRC) $(wildcard src/*.h)
 	$(Q)$(CC_DESKTOP) $(DESK_CFLAGS) $(DESKTOP_SRC) -o $@
 
 .PHONY: test
-test: desktop
+test: desktop headers
 	$(Q)cmp $(FRAME) $(GOLDEN) && echo "PASS    $(FRAME) matches $(GOLDEN)"
 
 # Overwrite the golden image with the current desktop output. Look at it first.
 .PHONY: golden
 golden: desktop
 	$(Q)cp $(FRAME) $(GOLDEN) && echo "GOLDEN  $(GOLDEN) updated"
+
+# Headers not yet used by any .c file still have to compile, and their
+# static_asserts must hold, on both targets.
+.PHONY: headers
+headers:
+	$(Q)for h in src/scene_format.h; do \
+	  $(CC_DESKTOP) -std=c11 $(WARN) -fsyntax-only -x c $$h && \
+	  $(CC_DEVICE) -std=c11 $(WARN) -fsyntax-only -x c $$h || exit 1; done
+	@echo "HEADERS ok"
+
+# ---- Python tools (stage 2) ---------------------------------------------------
+PYTHON ?= python3
+# numpy unpacked locally (no pip on this machine) is used when present.
+ifneq ($(wildcard .pydeps/numpy),)
+export PYTHONPATH := $(CURDIR)/.pydeps
+endif
+SCENE_PLY = assets/test_scene.ply
+SCENE_BIN = assets/scene.bin
+
+.PHONY: scene
+scene:
+	$(Q)$(PYTHON) tools/make_test_scene.py $(SCENE_PLY)
+	$(Q)$(PYTHON) tools/convert.py $(SCENE_PLY) -o $(SCENE_BIN)
+
+.PHONY: goldens
+goldens:
+	$(Q)$(PYTHON) tools/make_golden.py --scene $(SCENE_BIN) --ply $(SCENE_PLY)
 
 .PHONY: clean
 clean:

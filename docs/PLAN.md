@@ -3,13 +3,13 @@
 Each milestone ends with a clean build, passing budget asserts, checked desktop
 output, and a commit. See `CLAUDE.md`.
 
-## 1. Hello-world NWA on device (current stage)
+## 1. Hello-world NWA on device (done)
 - Repo scaffold, Makefile (`make`, `make desktop`, `make run`), RAM budget table.
 - Strip renderer (320x40) proven on device and desktop: gradient, "SPLATCALC"
   text, and frame time in ms. The Back key exits.
 - Desktop backend writes `out/frame.ppm`. The first golden image is in `tests/golden/`.
 
-## 2. Python converter and numpy preview
+## 2. Python converter and numpy preview (done)
 - `tools/`: `.ply` to quantised binary (positions, scales/covariance, colour,
   opacity) laid out for direct `const` access from flash.
 - Precomputed per-direction sort orders, so the device never sorts at runtime.
@@ -30,3 +30,4 @@ output, and a commit. See `CLAUDE.md`.
 ## 6. 5–10 fps
 - Profile on device and optimise: fixed point where it helps, culling per
   strip, and tile/strip binning.
+- Baseline frame time is 9-10ms, for an empty scene

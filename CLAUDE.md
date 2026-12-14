@@ -34,10 +34,13 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 ## Layout
 
 - `src/`: C sources (core, strip renderer, font, platform backends, budget).
-- `tools/`: Python tooling (the `.ply` converter comes in stage 2).
-- `assets/`: icon and, later, converted splat data.
-- `tests/golden/`: reference PPM frames from the desktop build.
-- `docs/PLAN.md`: milestones.
+- `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
+  reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
+  `make_test_scene.py` and `make_golden.py`.
+- `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (converted, see `docs/FORMAT.md`).
+- `tests/golden/`: `hello.ppm` (desktop frame), `<pose>.png` reference renders of
+  `tests/cameras.json`, `compare.png` (quantised vs original).
+- `docs/PLAN.md`: milestones. `docs/FORMAT.md`: scene.bin layout.
 
 ## Commands
 
@@ -46,3 +49,6 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
 - `make desktop`: native build, which runs and writes `out/frame.ppm`.
 - `make test`: desktop build, then compare against `tests/golden/`.
 - `make run`: install on a USB-connected calculator through `nwlink install-nwa`.
+- `make headers`: compile headers not yet used by any .c file on both targets.
+- `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
+  `.pydeps/` to PYTHONPATH when it exists).

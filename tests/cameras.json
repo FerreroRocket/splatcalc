@@ -1,0 +1,12 @@
+{
+  "comment": "Orbit poses around the bbox centre, y up. yaw/pitch in degrees; distance is a multiple of the bbox half-diagonal; fov_y in degrees. Image is 320x240.",
+  "fov_y": 60.0,
+  "poses": [
+    {"name": "front",     "yaw": 0,    "pitch": 15, "distance": 1.6},
+    {"name": "three_q",   "yaw": 40,   "pitch": 25, "distance": 1.5},
+    {"name": "side",      "yaw": 90,   "pitch": 5,  "distance": 1.7},
+    {"name": "back_high", "yaw": 200,  "pitch": 45, "distance": 1.6},
+    {"name": "top",       "yaw": 300,  "pitch": 80, "distance": 1.8},
+    {"name": "close",     "yaw": 135,  "pitch": 12, "distance": 1.1}
+  ]
+}

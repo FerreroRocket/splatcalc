@@ -4,7 +4,7 @@ A Gaussian splat viewer for the NumWorks N0120 calculator, built as a native
 NWA app (STM32H725 Cortex-M7 @ 550 MHz, 320x240 RGB565 screen, about 149 KB
 of app RAM).
 
-Status: **stage 0**. The app shows a colour gradient, the "SPLATCALC" title
+Status: **stage 2** (converter and reference renderer). On the device the app still runs the stage 0 demo, which shows a colour gradient, the "SPLATCALC" title
 and the frame time, all drawn through the 320x40 strip renderer. Press
 **Back** to exit. See [docs/PLAN.md](docs/PLAN.md) for the milestones and
 [CLAUDE.md](CLAUDE.md) for the project rules.
@@ -15,7 +15,8 @@ and the frame time, all drawn through the 320x40 strip renderer. Press
   `sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi`)
 - Node.js and npm. `nwlink@0.0.19` is fetched automatically through `npx`.
 - A native C compiler (`cc`) for the desktop build
-- Python 3, for `tools/`
+- Python 3 with numpy, for `tools/`. Either `sudo apt install python3-numpy`, or unpack the
+  numpy wheel into `.pydeps/`, which the Makefile picks up automatically.
 
 ## Build
 
@@ -25,6 +26,10 @@ make check      # link against EADK through nwlink (catches unresolved symbols)
 make desktop    # native build: renders the same frame to out/frame.ppm
 make test       # desktop frame compared with tests/golden/hello.ppm
 make clean
+
+make scene      # tools: synthetic .ply -> assets/scene.bin
+make goldens    # tools: reference renders -> tests/golden/*.png + compare.png
+python3 tools/preview.py assets/scene.bin --pose top --ply assets/test_scene.ply
 ```
 
 The device build prints its static RAM use (`.data + .bss`) and fails if
@@ -62,8 +67,8 @@ src/            C sources
   strip.c/.h      320x40 strip renderer (the only path to the screen)
   font.c/.h       5x7 bitmap font drawn into strips
   app.c/.h        main loop and the hello-world scene
-tools/          Python tooling (make_icon.py now. The .ply converter comes in stage 2)
-assets/         icon.png and, later, converted splat data
-tests/golden/   reference frames for the desktop build
-docs/PLAN.md    milestones
+tools/          Python: converter, reference renderer, goldens (see docs/FORMAT.md)
+assets/         icon.png, test_scene.ply (synthetic), scene.bin (converted)
+tests/          cameras.json (6 orbit poses), golden/ reference frames
+docs/           PLAN.md milestones, FORMAT.md scene.bin layout
 ```
