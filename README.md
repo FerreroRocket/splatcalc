@@ -4,19 +4,20 @@ A Gaussian splat viewer for the NumWorks N0120 calculator, built as a native
 NWA app (STM32H725 Cortex-M7 @ 550 MHz, 320x240 RGB565 screen, about 149 KB
 of app RAM).
 
-Status: **stage 7** (packed per-pixel state: one load and one store per pixel). The device app is a
-viewer for the scene:
+Status: **stage 8** (one device raster, packed-a; a converter for real 3DGS
+captures). The device app is a viewer for the scene. It opens on the home
+view, with the camera distance fitted so the scene's bounds fill the frame:
 
 | Key | Action |
 |---|---|
 | arrows | orbit: yaw and pitch (half resolution while held) |
 | + / − | zoom in / out |
-| OK | reset to the current pose |
-| 1-6 | jump to a test pose |
-| 0 | bench: microbenchmarks, then every raster variant x every pose x 4 runs |
-| Var | cycle the raster variant (name shown in the readout) |
-| EXE | toggle the fps / ms readout |
-| Back | quit |
+| OK | back to the home view |
+| 1-6 | jump to a test pose (`tests/cameras.json`) |
+| 0 | bench: 6 fitted orbit poses x 4 frames (works on any scene) |
+| Toolbox | microbenchmarks and buffer addresses |
+| EXE | toggle the readout: fps, ms, visible / total splats (`!` = table overflow) |
+| Back | quit (any key leaves a bench screen) |
 
 See [docs/PLAN.md](docs/PLAN.md) for the milestones and [CLAUDE.md](CLAUDE.md)
 for the project rules.
@@ -36,12 +37,47 @@ for the project rules.
 make            # device app: target/splatcalc.nwa
 make check      # link with EADK + the scene as external data (catches unresolved symbols)
 make desktop    # native build: hello frame to out/frame.ppm
-make test       # hello frame + C renderer vs tests/golden/ (every raster variant, full and half res, >= 38 dB)
+make test       # hello frame + C renderer vs tests/golden/ (full and half res, >= 38 dB) + converter test
 make clean
 
-make scene      # tools: synthetic .ply -> assets/scene.bin
+make scene      # tools: synthetic test .ply -> assets/scene.bin
 make goldens    # tools: reference renders -> tests/golden/*.png + compare.png
-python3 tools/preview.py assets/scene.bin --pose top --ply assets/test_scene.ply
+make capture    # tools: synthetic capture-like .ply -> convert -> out/capture_preview.png
+```
+
+## Converting a real capture
+
+`tools/convert.py` takes a standard 3DGS `.ply` (binary little-endian, SH
+degree 0-3; only the DC colour is used) and prints the splat count before and
+after every step:
+
+```sh
+python3 tools/convert.py point_cloud.ply --auto-crop --up -y --scale-boost 1.15 -o assets/scene.bin
+```
+
+| Step | Options |
+|---|---|
+| crop (input coordinates) | `--crop X0 Y0 Z0 X1 Y1 Z1` (box), `--crop CX CY CZ R` (sphere), or `--auto-crop [PCT]`: the box holding the central PCT% (default 80) of the opacity-weighted positions per axis, grown by `--crop-pad` (0.15) per side |
+| floaters | `--min-opacity` (0.05); `--max-scale` (0.05: drop splats whose largest sigma exceeds 5% of the crop diagonal); `--min-neighbours` (3, 0 = off): neighbours among the opaque splats in a 3x3x3 block of voxels of `--neighbour-cell` x the crop diagonal (0.01, at least 2 median sigmas) |
+| budget | `--max-splats` (4500, under the 4,960 visible limit) by importance = opacity x area of the two largest axes. `--select cells` (default) takes them best-first round-robin over voxel cells (diagonal / `--select-cells`, 32); `--select global` is a plain top-K |
+| fill | `--scale-boost` (1.0; 1.0-1.3 enlarges the survivors to fill pruning holes) |
+| frame | recentre on the crop, `--up x\|y\|z\|-x\|-y\|-z` (the input axis that points up; COLMAP-based captures are often `-y`) rotated to +y, scaled so the crop half-diagonal is `--size` (4) units |
+
+Why `--select cells`: in a capture, splats grow away from the subject. A
+global top-K by opacity x area then keeps only the big ground and background
+splats, and the subject disappears. On the synthetic capture (`make capture`)
+global top-K keeps no vase, box or table splats at all (18.0 dB against the
+full original), and cells keeps all three (19.9 dB).
+
+`tools/preview.py` takes the same options, runs the same pipeline, and writes
+a comparison sheet: the full original (every splat in the crop, float
+renderer) next to the pruned scene as the device renders it, at 4 orbit poses
+from the fitted home distance, with the PSNR of each pose. The original keeps
+its floaters, so their removal counts against the PSNR (the diff column shows
+where).
+
+```sh
+python3 tools/preview.py point_cloud.ply --auto-crop --up -y --sheet out/preview.png --scene-out out/scene.bin
 ```
 
 The device build checks the linked `.data + .bss` plus the 16 KB stack
@@ -82,7 +118,7 @@ example with `usbipd`).
 
 The only timer apps can use is the 1 ms EADK timer. The DWT cycle counter
 faults because apps run unprivileged. Single frames are therefore accurate to
-about 1 ms per stage, and the bench averages 10 frames per pose.
+about 1 ms per stage, and the bench averages 4 frames per pose.
 
 ## Layout
 
@@ -96,33 +132,34 @@ src/            C sources
   font.c/.h       5x7 bitmap font drawn into strips
   app.c/.h        stage 0 hello-world scene (desktop test only)
   viewer.c/.h     device viewer: orbit, bench, diagnostics (platform-agnostic)
-  render.c/.h     splat renderer (project, radix sort, strip raster)
+  render.c/.h     splat renderer (project, radix sort, strip frame, camera fit)
+  raster.c        the device raster (packed-a)
+  raster_ref.c    desktop-only reference raster (base), reported by make test
   scene_format.h  scene.bin layout; exp_lut.h (generated)
-tools/          Python: converter, reference renderer, goldens (see docs/FORMAT.md)
+tools/          Python: converter, preview, reference renderer, goldens, tests (see docs/FORMAT.md)
 assets/         icon.png, test_scene.ply (synthetic), scene.bin (converted)
 tests/          cameras.json (6 orbit poses; becomes build/gen/cameras.h), golden/ reference frames
 target/         built .nwa files (not committed)
 docs/           PLAN.md milestones, FORMAT.md scene.bin layout
 ```
 
-## Raster variants
+## Raster
 
-All variants are in the same .nwa. **Var** cycles through them, and the bench (0)
-measures each one. `make test` checks every gated variant against the goldens.
+The device has one raster, **packed-a**: one u32 per pixel (T + R8G8B8),
+one load and one store per blended pixel, exp via 2^-y (shift + quadratic, no
+LUT), premultiplied colour with a saturating add, and per row only the x
+interval where alpha can be nonzero. `tools/splatlib.py` (`raster_device`) is
+its bit-level specification, and the goldens come from it. `make test` needs
+>= 38 dB (it gets 53-71). The stage 5-6 `base` raster (RGB565 running
+average, float d, divides) stays as a desktop-only reference, rendered and
+reported by `make test` but not gated (37.97-42.9 dB).
 
-| Variant | What it adds |
-|---|---|
-| base | the stage 5 raster: square 3 sigma box, float d per pixel, divides |
-| cutoff | radius where alpha rounds to 0 for this opacity (`EXP_CUT`); drops splats with opacity < 1/255 |
-| spans | per row, only the x interval where d < cutoff (solved from the conic) |
-| fixed | integer inner loop: forward-differenced fixed-point d, LUT index = d >> 16, divide-free blend (`RECIP` LUT) |
-| packed-a | one u32 per pixel (T + R8G8B8), one load and one store per blended pixel, exp via 2^-y (shift + quadratic, no LUT), premultiplied colour with a saturating add. **Ungated**: 37.97 dB vs goldens on `close` |
-| packed-b | as packed-a, but running-average colour with one UDIV per blend (default) |
+Bench screen (0): the scene's splat count, then one line per fitted orbit pose
+(yaw, distance, visible and dropped splats, raster ms, kpx evaluated, ns per
+evaluated pixel), then the mean projection, sort, raster and push times and
+the fps. The poses come from the scene's own bounds, so it works on any scene.
 
-The u16 variants (base to fixed) keep RGB565 plus a u8 transmittance buffer,
-both carved from the same 25.6 KB strip buffer.
-
-Bench screen: the microbenchmarks in ns per iteration are
+Microbenchmark screen (Toolbox), in ns per iteration:
 - alu: an LCG loop with no memory access
 - rmw16 / rmw32: u16 / u32 read-modify-write over the strip buffer, per access
 - stk: u16 read-modify-write over 1 KB on the stack
@@ -130,4 +167,4 @@ Bench screen: the microbenchmarks in ns per iteration are
 - lutR / lutF: the LCG plus one byte from a 256-B table in RAM / in flash
 - udiv: the LCG plus one UDIV
 
-After that comes one line per variant: raster ms per pose, kpx evaluated per frame, and ns per evaluated pixel. The screen ends with the mean projection, sort and push time, the best variant's fps, and the buffer addresses.
+Then the buffer addresses.

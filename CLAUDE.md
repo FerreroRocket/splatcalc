@@ -52,16 +52,20 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 ## Layout
 
 - `src/`: C sources: core, strip renderer, font, platform backends, budget, `viewer.c`
-  (the device UI), `render.c` (projection, sort and frame, which follow `tools/splatlib.py`
-  exactly), `raster.c` (the raster variants, which can be switched at
-  runtime; `raster_base` is the reference, and the others must pass `make test`),
-  `microbench.c`, and `exp_lut.h` (generated: EXP_LUT, EXP_CUT, RECIP).
-  The packed inner loops are held to one load and one store per pixel (see Hardware facts;
+  (the device UI), `render.c` (projection, sort, frame and camera fit, which follow
+  `tools/splatlib.py` exactly), `raster.c` (packed-a, the only device raster; `noinline`),
+  `raster_ref.c` (`base`, a desktop-only reference built with `-DSPLATCALC_REFERENCE`,
+  never linked into the device app), `microbench.c`, and `exp_lut.h` (generated:
+  EXP_LUT, EXP_CUT).
+  The packed inner loop is held to one load and one store per pixel (see Hardware facts;
   check with arm-none-eabi-objdump).
-- `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
-  reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
-  `make_test_scene.py` and `make_golden.py`.
-- `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (converted, see `docs/FORMAT.md`).
+- `tools/`: Python tooling. `splatlib.py` holds the shared code: `render()` is the float
+  original, and `project_device()` + `raster_device()` are the bit-level spec the C renderer
+  must match (the goldens come from them). `convert.py` is the converter pipeline (also
+  imported by `preview.py`, `make_golden.py` and `test_convert.py`). Also
+  `make_test_scene.py` and `make_capture_scene.py` (synthetic capture-like .ply).
+- `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (converted with the Makefile's
+  `SCENE_ARGS`, see `docs/FORMAT.md`).
 - `tests/golden/`: `hello.ppm` (desktop frame), `<pose>.png` and `<pose>_lo.png` (half res,
   pixel-doubled) reference renders of `tests/cameras.json`, `compare.png` (quantised vs original).
 - `docs/PLAN.md`: milestones. `docs/FORMAT.md`: scene.bin layout.
@@ -74,12 +78,18 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 - `make check`: link against the EADK symbols (scene as external data) through `nwlink nwa-bin`.
 - `make desktop`: native build, which runs and writes `out/frame.ppm`.
 - `make test`: the desktop build checks `hello.ppm` byte for byte, then `tools/check_render.py`
-  renders all poses in C with every raster variant at full and half resolution (from a deliberately misaligned
-  scene buffer) and needs >= 38 dB against `tests/golden/`. It also prints the raster
-  diagnostics.
+  renders all poses in C with packed-a at full and half resolution (from a deliberately misaligned
+  scene buffer) and needs >= 38 dB against `tests/golden/`. It reports the `base` reference
+  (not gated), checks the C camera fit against splatlib, and prints the raster diagnostics.
+  Then `tools/test_convert.py` converts a synthetic capture and checks the filters, the frame
+  and the C render at the fitted camera.
 - `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
 - Code in RAM is not possible: executing from RAM faults on the device (stage 6).
 - `make run`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
 - `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
-  `.pydeps/` to PYTHONPATH when it exists).
+  `.pydeps/` to PYTHONPATH when it exists). Run them in that order: `make goldens` re-converts
+  the test scene with `SCENE_ARGS` and refuses a scene.bin that does not match.
+- `make capture`: synthetic capture -> converter -> `out/capture_preview.png`.
+- Desktop binary: `--scene F --cam YAW PITCH DIST FOV | --fit YAW PITCH FOV`, `--reference`
+  (base raster), `--scale 2`, `--microbench`.

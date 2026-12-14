@@ -5,10 +5,11 @@
  * Usage:
  *   splatcalc_desktop [out.ppm]
  *       stage 0 hello frame (default out/frame.ppm)
- *   splatcalc_desktop --scene scene.bin --cam YAW PITCH DIST FOV [--scale 1|2]
- *                     [--variant NAME] [--out out.ppm] [--microbench]
- *   splatcalc_desktop --variants    (lists the raster variants)
- *       render a splat scene and print "stats" and "buffers" lines
+ *   splatcalc_desktop --scene scene.bin [--cam YAW PITCH DIST FOV | --fit YAW PITCH FOV]
+ *                     [--scale 1|2] [--reference] [--out out.ppm] [--microbench]
+ *       render a splat scene and print "stats", "fit" and "buffers" lines.
+ *       --fit: distance fitted to the scene bbox (the device's default camera).
+ *       --reference: the desktop-only reference raster (base) instead of packed-a.
  */
 #define _POSIX_C_SOURCE 199309L
 #include <stdio.h>
@@ -112,7 +113,7 @@ static int render_main(int argc, char *argv[]) {
   const char *scene_path = NULL;
   render_camera_t cam = {30.0f, 20.0f, 2.2f, 60.0f};
   int scale = 1;
-  bool micro = false;
+  bool micro = false, fit = false;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--scene") && i + 1 < argc) {
       scene_path = argv[++i];
@@ -120,16 +121,8 @@ static int render_main(int argc, char *argv[]) {
       out_path = argv[++i];
     } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
       scale = atoi(argv[++i]);
-    } else if (!strcmp(argv[i], "--variant") && i + 1 < argc) {
-      const char *name = argv[++i];
-      int v = 0;
-      while (v < render_variant_count() && strcmp(render_variant_name(v), name)) v++;
-      if (v == render_variant_count()) die("unknown --variant (see --variants)");
-      render_set_variant(v);
-    } else if (!strcmp(argv[i], "--variants")) {
-      for (int v = 0; v < render_variant_count(); v++)
-        printf("%s%s\n", render_variant_name(v), render_variant_gated(v) ? "" : " (ungated)");
-      return 0;
+    } else if (!strcmp(argv[i], "--reference")) {
+      render_use_reference(true);
     } else if (!strcmp(argv[i], "--microbench")) {
       micro = true;
     } else if (!strcmp(argv[i], "--cam") && i + 4 < argc) {
@@ -137,9 +130,15 @@ static int render_main(int argc, char *argv[]) {
       cam.pitch_deg = strtof(argv[++i], NULL);
       cam.distance = strtof(argv[++i], NULL);
       cam.fov_y_deg = strtof(argv[++i], NULL);
+      fit = false;
+    } else if (!strcmp(argv[i], "--fit") && i + 3 < argc) {
+      cam.yaw_deg = strtof(argv[++i], NULL);
+      cam.pitch_deg = strtof(argv[++i], NULL);
+      cam.fov_y_deg = strtof(argv[++i], NULL);
+      fit = true;
     } else {
-      die("usage: splatcalc_desktop --scene FILE [--cam YAW PITCH DIST FOV] [--scale 1|2]"
-          " [--variant NAME] [--out FILE] [--microbench] | --variants");
+      die("usage: splatcalc_desktop --scene FILE [--cam YAW PITCH DIST FOV | --fit YAW PITCH FOV]"
+          " [--scale 1|2] [--reference] [--out FILE] [--microbench]");
     }
   }
   if (!scene_path) die("--scene is required");
@@ -154,6 +153,7 @@ static int render_main(int argc, char *argv[]) {
             render_scene_status_text(status), n, expected);
     return 1;
   }
+  if (fit) cam.distance = render_fit_distance(cam.yaw_deg, cam.pitch_deg, cam.fov_y_deg);
   render_stats_t st;
   render_frame(&cam, scale, &st);
   render_buffers_t b;
@@ -164,7 +164,8 @@ static int render_main(int argc, char *argv[]) {
          (unsigned)st.us_sort, (unsigned)st.us_raster, (unsigned)st.us_push,
          (unsigned)st.overlaps, (unsigned)st.px_evaluated, (unsigned)st.px_saturated,
          (unsigned)st.contribs, (unsigned)st.px_terminated, (unsigned)st.bbox_area);
-  printf("buffers table=%p index=%p tbuf=%p strip=%p\n", b.table, b.index, b.tbuf, b.strip);
+  printf("fit count=%u distance=%.6f\n", (unsigned)render_scene_count(), (double)cam.distance);
+  printf("buffers table=%p index=%p strip=%p\n", b.table, b.index, b.strip);
   if (micro) {
     microbench_t mb;
     microbench_run(data, n, &mb);

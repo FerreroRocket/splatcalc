@@ -1,44 +1,54 @@
 #!/usr/bin/env python3
 """Render every pose in tests/cameras.json from scene.bin into
-tests/golden/<pose>.png (full res) and <pose>_lo.png (half res, pixel-doubled), and build tests/golden/compare.png. Each row of the
-sheet shows the quantised device render, the original float render, and
-their absolute difference x4. Prints PSNR per pose.
+tests/golden/<pose>.png (full res) and <pose>_lo.png (half res, pixel-doubled)
+with the device-path reference (splatlib, the packed-a spec), and build
+tests/golden/compare.png. Each row of the sheet shows the quantised device
+render, the original float render, and their absolute difference x4. Prints
+PSNR per pose.
 
-Usage: python3 tools/make_golden.py [--scene assets/scene.bin]
-                                    [--ply assets/test_scene.ply]
-                                    [--cameras tests/cameras.json] [--out tests/golden]
+The original is the input .ply run through the same tools/convert.py options
+that made scene.bin (convert.full_original: every splat in the crop, in the
+output frame), which is checked by re-converting and comparing bytes.
+
+Usage: python3 tools/make_golden.py [--scene assets/scene.bin] [--cameras tests/cameras.json]
+                                    [--out tests/golden] -- input.ply [convert.py options]
 """
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from splatlib import (H, W, activate, draw_text, load_cameras, psnr, read_ply,
-                      read_scene, render_original, render_quantised, write_png)
+import convert
 
-GAP, LABEL = 4, 12
+from splatlib import (abs_diff_x4, compare_sheet, load_cameras, psnr, read_scene,
+                      render_original, render_quantised, write_png)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--scene", default="assets/scene.bin")
-    ap.add_argument("--ply", default="assets/test_scene.ply")
     ap.add_argument("--cameras", default="tests/cameras.json")
     ap.add_argument("--out", default="tests/golden")
-    args = ap.parse_args()
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = ap.parse_args(argv[:split])
+    conv_ap = argparse.ArgumentParser(prog="make_golden.py -- (convert.py options)")
+    convert.add_args(conv_ap)
+    conv_args = convert.parse_args(conv_ap, argv[split + 1:] or ["assets/test_scene.ply"])
 
     cams = load_cameras(args.cameras)
     scene = read_scene(args.scene)
-    act = activate(read_ply(args.ply))
+    res = convert.build(conv_args, log=lambda *a: None)
+    if res["blob"] != Path(args.scene).read_bytes():
+        sys.exit(f"error: {args.scene} was not made from {conv_args.input} with these options "
+                 "(run make scene first)")
+    act = convert.full_original(res)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
     poses = cams["poses"]
-    sheet_w = 3 * W + 4 * GAP
-    sheet = np.full((LABEL + len(poses) * (H + LABEL + GAP) + GAP, sheet_w, 3), 32, np.uint8)
-    for c, title in enumerate(["QUANTISED (DEVICE)", "ORIGINAL (FLOAT)", "ABS DIFF X4"]):
-        draw_text(sheet, GAP + c * (W + GAP) + 2, 3, title)
-
+    rows = []
     print(f"scene {args.scene}: {scene['count']} splats, "
           f"{Path(args.scene).stat().st_size} bytes")
     print(f"{'pose':<10} {'PSNR dB':>8} {'visible':>8} {'dropped':>8}  (PSNR: quantised vs original)")
@@ -54,13 +64,9 @@ def main():
         results.append(p)
         print(f"{pose['name']:<10} {p:>8.2f} {st['visible']:>8} {st['dropped']:>8}")
 
-        diff = np.clip(np.abs(q.astype(int) - ref.astype(int)) * 4, 0, 255).astype(np.uint8)
-        y = LABEL + r * (H + LABEL + GAP) + LABEL
-        draw_text(sheet, GAP + 2, y - LABEL + 3,
-                  f"{pose['name']}  YAW {pose['yaw']} PITCH {pose['pitch']}  PSNR {p:.1f} DB")
-        for c, img in enumerate([q, ref, diff]):
-            x = GAP + c * (W + GAP)
-            sheet[y:y + H, x:x + W] = img
+        rows.append((f"{pose['name']}  YAW {pose['yaw']} PITCH {pose['pitch']}  PSNR {p:.1f} DB",
+                     [q, ref, abs_diff_x4(q, ref)]))
+    sheet = compare_sheet(["QUANTISED (DEVICE)", "ORIGINAL (FLOAT)", "ABS DIFF X4"], rows)
     write_png(out / "compare.png", sheet)
     print(f"{'mean':<10} {'':>4} {np.mean(results):>8.2f}")
     print(f"wrote {len(poses)} goldens and {out / 'compare.png'}")

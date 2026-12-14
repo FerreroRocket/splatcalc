@@ -1,5 +1,6 @@
 /* Gaussian splat renderer. tools/splatlib.py (project_device, raster_device)
- * is the specification: keep the two in step, including rounding. */
+ * is the specification: keep the two in step, including rounding. The
+ * raster itself is in raster.c (packed-a). */
 #include "render.h"
 
 #include <math.h>
@@ -21,51 +22,20 @@ vis_t render_table[RENDER_TABLE_MAX];
 /* Radix ping-pong index arrays. After sorting, render_order[n] is the n-th entry front to back. */
 uint16_t render_order[RENDER_TABLE_MAX];
 static uint16_t idx_tmp[RENDER_TABLE_MAX];
-uint8_t *render_tbuf;
 uint16_t render_exp_cut[256];
 static_assert(sizeof(render_table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
 static_assert(sizeof(render_order) + sizeof(idx_tmp) == BUDGET_SORT_INDEX,
               "index arrays must match budget.h");
-/* u16 variants: RGB565 pixels, then u8 T, both inside the strip buffer. */
-static_assert(SCREEN_W * STRIP_H * 3 <= STRIP_BUF_BYTES, "u16 variants need 3 bytes per px");
+#ifdef SPLATCALC_REFERENCE
+/* Desktop reference raster: RGB565 pixels, then u8 T, inside the strip buffer. */
+static_assert(SCREEN_W * STRIP_H * 3 <= STRIP_BUF_BYTES, "raster_base needs 3 bytes per px");
+static bool use_reference;
+void render_use_reference(bool on) { use_reference = on; }
+#endif
 
 uint32_t render_table_len;
 int render_w = SCREEN_W, render_h = SCREEN_H;
 raster_diag_t render_diag;
-
-/* ---- variants ------------------------------------------------------------- */
-
-typedef enum { PACK_NONE, PACK_PREMUL, PACK_AVERAGE } packing_t;
-
-typedef struct {
-  const char *name;
-  raster_fn fn;            /* u16 variants */
-  raster_packed_fn pfn;    /* packed variants */
-  packing_t packing;
-  bool cutoff;   /* radius from the opacity-aware cutoff instead of 3 sigma */
-  bool gated;    /* must pass make test (>= 38 dB vs goldens) */
-} variant_t;
-
-static const variant_t variants[] = {
-  {"base", raster_base, NULL, PACK_NONE, false, true},
-  {"cutoff", raster_base, NULL, PACK_NONE, true, true},
-  {"spans", raster_spans, NULL, PACK_NONE, true, true},
-  {"fixed", raster_fixed, NULL, PACK_NONE, true, true},
-  /* Premultiplied: 37.97 dB vs goldens on "close" (but closer to the float
-   * original than the goldens are). Kept for the bench, not gated. */
-  {"packed-a", NULL, raster_packed_a, PACK_PREMUL, true, false},
-  {"packed-b", NULL, raster_packed_b, PACK_AVERAGE, true, true},
-};
-#define VARIANT_COUNT ((int)(sizeof(variants) / sizeof(variants[0])))
-static int variant = 5; /* packed-b */
-
-int render_variant_count(void) { return VARIANT_COUNT; }
-const char *render_variant_name(int v) { return variants[v].name; }
-bool render_variant_gated(int v) { return variants[v].gated; }
-int render_get_variant(void) { return variant; }
-void render_set_variant(int v) {
-  if (v >= 0 && v < VARIANT_COUNT) variant = v;
-}
 
 static const uint8_t *scene;   /* scene.bin in flash, any alignment */
 static splt_header_t hdr;      /* RAM copy of its 36-byte header */
@@ -112,7 +82,6 @@ const char *render_scene_status_text(render_scene_status_t status) {
 void render_buffers(render_buffers_t *out) {
   out->table = render_table;
   out->index = render_order;
-  out->tbuf = (const uint8_t *)strip_buffer() + SCREEN_W * STRIP_H * 2; /* u16 variants */
   out->strip = strip_buffer();
 }
 
@@ -156,6 +125,48 @@ static void make_camera(const render_camera_t *rc, cam_t *c) {
   c->zmax = dist + radius;
 }
 
+/* Smallest orbit distance at which all 8 bbox corners are in front of the
+ * camera and inside FIT_MARGIN of the full-resolution frame. Bisection, the
+ * same loop as tools/splatlib.py fit_distance(). */
+#define FIT_MARGIN 0.92f
+#define FIT_MIN    0.5f
+#define FIT_MAX    8.0f
+
+static bool corners_fit(float yaw, float pitch, float dist, float fov) {
+  const render_camera_t rc = {yaw, pitch, dist, fov};
+  cam_t c;
+  make_camera(&rc, &c);
+  const float hw = FIT_MARGIN * 0.5f * (float)SCREEN_W, hh = FIT_MARGIN * 0.5f * (float)SCREEN_H;
+  for (int k = 0; k < 8; k++) {
+    float d[3], t[3];
+    for (int i = 0; i < 3; i++)
+      d[i] = ((k >> i) & 1 ? hdr.bbox_max[i] : hdr.bbox_min[i]) - c.campos[i];
+    for (int r = 0; r < 3; r++) t[r] = c.W[r][0] * d[0] + c.W[r][1] * d[1] + c.W[r][2] * d[2];
+    if (t[2] <= 1e-6f) return false;
+    if (fabsf(c.fx * t[0] / t[2]) > hw || fabsf(c.fy * t[1] / t[2]) > hh) return false;
+  }
+  return true;
+}
+
+float render_fit_distance(float yaw_deg, float pitch_deg, float fov_y_deg) {
+  if (!scene) return 2.0f;
+  const int saved_h = render_h;
+  render_h = SCREEN_H; /* fit the full-resolution frame */
+  float lo = FIT_MIN, hi = FIT_MAX;
+  if (corners_fit(yaw_deg, pitch_deg, lo, fov_y_deg)) {
+    hi = lo;
+  } else if (corners_fit(yaw_deg, pitch_deg, hi, fov_y_deg)) {
+    for (int i = 0; i < 24; i++) {
+      const float mid = 0.5f * (lo + hi);
+      if (corners_fit(yaw_deg, pitch_deg, mid, fov_y_deg)) hi = mid; else lo = mid;
+    }
+  }
+  render_h = saved_h;
+  return hi;
+}
+
+uint32_t render_scene_count(void) { return scene ? hdr.count : 0; }
+
 /* ---- projection ---------------------------------------------------------- */
 
 /* Walks the splats in file order and fills the visible table. Returns the
@@ -168,9 +179,7 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
   }
   const float cs = hdr.cov_scale;
   const float zscale = 65535.0f / (c->zmax - c->zmin);
-  const unsigned lut0 = EXP_LUT[0];
   const float fw = (float)render_w, fh = (float)render_h;
-  const bool cutoff = variants[variant].cutoff;
   uint32_t area = 0;
 
   render_table_len = 0;
@@ -178,7 +187,8 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
   for (unsigned n = 0; n < hdr.count; n++) {
     splt_splat_t s;
     splt_read_splat(scene, n, &s);
-    if ((s.opacity * lut0 + 127u) / 255u == 0) continue;
+    const unsigned icut = render_exp_cut[s.opacity];
+    if (icut == 0) continue;  /* alpha rounds to 0 even at the centre */
 
     float d[3], t[3];
     for (int i = 0; i < 3; i++) d[i] = center[i] + (float)s.pos[i] * hq[i] - c->campos[i];
@@ -211,9 +221,7 @@ static uint32_t project(const cam_t *c, uint32_t *dropped) {
     float mid = 0.5f * (a + cc);
     float lam = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
     float r;
-    const unsigned icut = render_exp_cut[s.opacity];
-    if (cutoff && icut == 0) continue;  /* opacity < 1/255 after rounding: no pixel */
-    if (cutoff && icut < EXP_LUT_SIZE) {
+    if (icut < EXP_LUT_SIZE) {
       /* Alpha rounds to 0 for LUT index >= icut, i.e. d >= icut * 9 / 256. */
       r = fminf(ceilf(sqrtf((float)icut * (9.0f / EXP_LUT_SIZE) * lam)), (float)R_MAX);
     } else {
@@ -275,22 +283,22 @@ static void sort_table(void) {
 static inline unsigned to5(unsigned c8) { return div255(c8 * 31u + 127u); }
 static inline unsigned to6(unsigned c8) { return div255(c8 * 63u + 127u); }
 
-/* Clears the strip, runs the selected raster variant, then finalises into
- * RGB565 at the start of the buffer. */
+/* Clears the strip, runs the raster, then finalises into RGB565 at the start
+ * of the buffer. */
 static void draw_strip(void *buf, int y0, int h, void *ctx) {
   (void)ctx;
-  const variant_t *v = &variants[variant];
   const int npx = render_w * h;
   uint32_t terminated = 0;
-  if (v->packing == PACK_NONE) {
+#ifdef SPLATCALC_REFERENCE
+  if (use_reference) {
     /* RGB565 running average, scaled by coverage here. */
     uint16_t *px = buf;
-    render_tbuf = (uint8_t *)buf + SCREEN_W * STRIP_H * 2;
+    uint8_t *tbuf = (uint8_t *)buf + SCREEN_W * STRIP_H * 2;
     memset(px, 0, sizeof(uint16_t) * (size_t)npx);
-    memset(render_tbuf, 255, (size_t)npx);
-    v->fn(px, y0, h);
+    memset(tbuf, 255, (size_t)npx);
+    raster_base(px, tbuf, y0, h);
     for (int i = 0; i < npx; i++) {
-      const unsigned t8 = render_tbuf[i];
+      const unsigned t8 = tbuf[i];
       terminated += t8 <= T_STOP;
       const unsigned o = 255u - t8, p = px[i];
       const unsigned r5 = div255((p >> 11) * o + 127u);
@@ -298,27 +306,21 @@ static void draw_strip(void *buf, int y0, int h, void *ctx) {
       const unsigned b5 = div255((p & 31u) * o + 127u);
       px[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
     }
-  } else {
-    uint32_t *pk = buf;
-    for (int i = 0; i < npx; i++) pk[i] = 0xFF000000u; /* T = 255, colour 0 */
-    v->pfn(pk, y0, h);
-    /* u32 -> RGB565 in place, forwards: out[i] (bytes 2i, 2i+1) never
-     * overwrites an unread in[j] (bytes 4j.., j > i). */
-    uint16_t *out = buf;
-    const bool avg = v->packing == PACK_AVERAGE;
-    for (int i = 0; i < npx; i++) {
-      const uint32_t p = pk[i];
-      const unsigned t8 = p >> 24;
-      terminated += t8 <= T_STOP;
-      unsigned r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
-      if (avg) {
-        const unsigned o = 255u - t8;
-        r = div255(r * o + 127u);
-        g = div255(g * o + 127u);
-        b = div255(b * o + 127u);
-      }
-      out[i] = (uint16_t)((to5(r) << 11) | (to6(g) << 5) | to5(b));
-    }
+    render_diag.px_terminated += terminated;
+    return;
+  }
+#endif
+  uint32_t *pk = buf;
+  for (int i = 0; i < npx; i++) pk[i] = 0xFF000000u; /* T = 255, colour 0 */
+  raster_packed(pk, y0, h);
+  /* u32 -> RGB565 in place, forwards: out[i] (bytes 2i, 2i+1) never
+   * overwrites an unread in[j] (bytes 4j.., j > i). */
+  uint16_t *out = buf;
+  for (int i = 0; i < npx; i++) {
+    const uint32_t p = pk[i];
+    terminated += (p >> 24) <= T_STOP;
+    const unsigned r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+    out[i] = (uint16_t)((to5(r) << 11) | (to6(g) << 5) | to5(b));
   }
   render_diag.px_terminated += terminated;
 }

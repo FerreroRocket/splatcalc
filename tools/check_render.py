@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Render test: render every pose in tests/cameras.json with the desktop C
-renderer, with EVERY raster variant (--variants), at full resolution against
-tests/golden/<pose>.png and at half resolution (pixel-doubled) against
-tests/golden/<pose>_lo.png. Both come from the numpy reference. It PASSES
-when every image reaches --min-psnr. Also checks that src/exp_lut.h and
-splatlib.TABLE_MAX match the C side, and prints the raster diagnostics and
-a per-variant summary.
+renderer at full resolution against tests/golden/<pose>.png and at half
+resolution (pixel-doubled) against tests/golden/<pose>_lo.png. Both come from
+the numpy reference (splatlib.raster_device, the packed-a spec). It PASSES
+when every packed-a image reaches --min-psnr. The desktop-only reference
+raster (base, --reference) is rendered too and reported, not gated.
+Also checks that src/exp_lut.h and splatlib.TABLE_MAX match the C side, that
+the C fitted camera (--fit) matches splatlib.fit_distance, and prints the
+raster diagnostics.
 
 Usage: python3 tools/check_render.py [--bin build/desktop/splatcalc_desktop]
            [--scene assets/scene.bin] [--cameras tests/cameras.json]
@@ -18,21 +20,20 @@ import sys
 from pathlib import Path
 
 from gen_exp_lut import render_header
-from splatlib import H, TABLE_MAX, W, load_cameras, psnr, read_png, read_ppm
+from splatlib import (H, TABLE_MAX, W, fit_distance, load_cameras, psnr, read_png,
+                      read_ppm, read_scene)
 
 
-def variants(args):
-    """[(name, gated)]: "(ungated)" variants are reported but cannot fail the test."""
-    res = subprocess.run([args.bin, "--variants"], capture_output=True, text=True, check=True)
-    return [(l.split()[0], "(ungated)" not in l) for l in res.stdout.splitlines() if l.strip()]
+# (name, extra desktop flags, gated)
+RASTERS = [("packed-a", [], True), ("base", ["--reference"], False)]
 
 
-def run(args, pose, fov, scale, variant):
+def run(args, pose, fov, scale, name, flags):
     suffix = "" if scale == 1 else "_lo"
-    out = Path(args.out) / variant / f"{pose['name']}{suffix}.ppm"
+    out = Path(args.out) / name / f"{pose['name']}{suffix}.ppm"
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--scale", str(scale),
-           "--variant", variant, "--cam",
+           *flags, "--cam",
            str(pose["yaw"]), str(pose["pitch"]), str(pose["distance"]), fov]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -43,6 +44,24 @@ def run(args, pose, fov, scale, variant):
     bufs = next((l for l in lines if l.startswith("buffers ")), "")
     p = psnr(read_ppm(out), read_png(Path(args.golden) / f"{pose['name']}{suffix}.png"))
     return st, p, bufs
+
+
+def check_fit(args, cams):
+    """The device's default camera: C render_fit_distance vs splatlib.fit_distance."""
+    scene = read_scene(args.scene)
+    fov = cams.get("fov_y", 60.0)
+    worst = 0.0
+    for yaw, pitch in ((30, 20), (120, 20), (210, -10), (300, 60)):
+        res = subprocess.run([args.bin, "--scene", args.scene, "--out", str(Path(args.out) / "fit.ppm"),
+                              "--fit", str(yaw), str(pitch), str(fov)],
+                             capture_output=True, text=True, check=True)
+        line = next(l for l in res.stdout.splitlines() if l.startswith("fit "))
+        c = float(line.split("distance=")[1])
+        py = fit_distance(scene["bbox_min"], scene["bbox_max"], yaw, pitch, fov)
+        worst = max(worst, abs(c - py))
+    good = worst < 1e-3
+    print(f"{'PASS' if good else 'FAIL'}    fitted camera: C vs splatlib differ by at most {worst:.2e}")
+    return good
 
 
 def main():
@@ -68,15 +87,15 @@ def main():
     fov = str(cams.get("fov_y", 60.0))
     summary = []
     bufs = ""
-    for variant, gated in variants(args):
-        print(f"\n== variant {variant}{'' if gated else ' (ungated: reported, not required)'}")
+    for name, flags, gated in RASTERS:
+        print(f"\n== {name}{'' if gated else ' (desktop reference: reported, not gated)'}")
         print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
               f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
         diag = []
         worst = float("inf")
         for pose in cams["poses"]:
-            st, p_full, bufs = run(args, pose, fov, 1, variant)
-            st_lo, p_lo, err = run(args, pose, fov, 2, variant)
+            st, p_full, bufs = run(args, pose, fov, 1, name, flags)
+            st_lo, p_lo, err = run(args, pose, fov, 2, name, flags)
             if st is None or st_lo is None:
                 print(f"{pose['name']:<10} FAIL: {bufs if st is None else err}")
                 ok = False
@@ -92,22 +111,23 @@ def main():
 
         print(f"{'pose':<10} {'overlaps':>8} {'px_eval':>8} {'saturated':>9} {'contribs':>8}"
               f" {'term %':>6} {'ns/px':>6} {'area':>6}   (full res)")
-        for name, st in diag:
+        for pname, st in diag:
             ns = st["raster_us"] * 1000 / st["px_evaluated"] if st["px_evaluated"] else 0
             area = st["bbox_area"] / st["visible"] if st["visible"] else 0
-            print(f"{name:<10} {st['overlaps']:>8} {st['px_evaluated']:>8} {st['px_saturated']:>9}"
+            print(f"{pname:<10} {st['overlaps']:>8} {st['px_evaluated']:>8} {st['px_saturated']:>9}"
                   f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f} {area:>6.0f}")
         if diag:
             px = sum(st["px_evaluated"] for _, st in diag)
             us = sum(st["raster_us"] for _, st in diag)
-            summary.append((variant + ("" if gated else "*"), worst, px / len(diag), us / len(diag) / 1000,
+            summary.append((name + ("" if gated else "*"), worst, px / len(diag), us / len(diag) / 1000,
                             us * 1000 / px if px else 0))
 
-    print(f"\n{'variant':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
+    ok &= check_fit(args, cams)
+    print(f"\n{'raster':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
           "   (full res, mean over poses)")
     for v, worst, px, ms, ns in summary:
         print(f"{v:<10} {worst:>7.2f} {px / 1000:>10.0f} {ms:>8.2f} {ns:>6.1f}")
-    print("* ungated: below --min-psnr is reported, not a failure")
+    print("* reference (desktop only): reported, not gated")
     print(bufs)
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
     print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden, full and half res (min {args.min_psnr} dB)")

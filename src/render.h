@@ -57,16 +57,22 @@ const char *render_scene_status_text(render_scene_status_t status);
  * when pushed. stats may be NULL. */
 void render_frame(const render_camera_t *cam, int scale, render_stats_t *stats);
 
-/* Raster variants (stage 6), selectable at runtime. */
-int render_variant_count(void);
-const char *render_variant_name(int v);
-bool render_variant_gated(int v);  /* false: experimental, not held to the make-test PSNR */
-int render_get_variant(void);
-void render_set_variant(int v);
+/* Splats in the selected scene (0 if none). */
+uint32_t render_scene_count(void);
+
+/* The default camera: the smallest orbit distance (multiple of the bbox
+ * half-diagonal) at which the whole scene bbox fits the full-resolution frame
+ * from this yaw / pitch. Matches tools/splatlib.py fit_distance(). */
+float render_fit_distance(float yaw_deg, float pitch_deg, float fov_y_deg);
+
+#ifdef SPLATCALC_REFERENCE
+/* Desktop only: draw with the reference raster (raster_base) instead of packed-a. */
+void render_use_reference(bool on);
+#endif
 
 /* Addresses of the big RAM buffers, to see which SRAM region they are in. */
 typedef struct {
-  const void *table, *index, *tbuf, *strip;
+  const void *table, *index, *strip;
 } render_buffers_t;
 void render_buffers(render_buffers_t *out);
 

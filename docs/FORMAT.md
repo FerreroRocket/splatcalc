@@ -20,7 +20,7 @@ drops them, because the device sorts every frame with a radix sort.
 | 32 | 4 | `f32 cov_scale` |
 | 36 | 24·N | splats |
 
-Size: `36 + 24N` bytes. At the default `--max-splats 8000` that is 192,036
+Size: `36 + 24N` bytes. At the default `--max-splats 4500` that is 108,036
 bytes. The converter fails if the file would exceed 2.0 MB.
 
 ## Splat record (24 bytes)
@@ -38,12 +38,27 @@ in file order.
 
 ## Converter pipeline
 
+`tools/convert.py` (options in the README). The input is a standard 3DGS
+`.ply`: `x y z`, `f_dc_0..2`, `opacity`, `scale_0..2`, `rot_0..3`, and any
+`f_rest_*` (SH degree 0-3; only the DC term is used).
+
 1. Activation: `opacity = sigmoid(o)`, `scale = exp(s)`, normalised quaternion
    `(rot_0..3) = (w, x, y, z)`, `colour = clamp(0.5 + 0.28209479·f_dc, 0, 1)`.
-2. Pruning: drops splats with non-finite fields, `opacity < 1/255`, largest
-   scale below 1e-6 or above 1e4, or a zero quaternion. Then keeps the top
-   `--max-splats` by `opacity · sx·sy·sz` (file order is kept).
-3. `Σ = R S Sᵀ Rᵀ`. `cov_scale = max|Σᵢⱼ| / 32767` over all splats.
+2. Sanity: drops non-finite fields, largest scale below 1e-7 or above 1e4,
+   and zero quaternions.
+3. Crop, in input coordinates: a box, a sphere, or `--auto-crop`'s
+   opacity-weighted percentile box. Its centre and diagonal set the frame and
+   the floater thresholds.
+4. Floaters: opacity, largest sigma versus the crop diagonal, and isolation
+   (neighbours among the opaque splats in a 3x3x3 voxel block).
+5. Budget: importance = opacity · σ₁σ₂ (the two largest axes). Selected
+   best-first round-robin over voxel cells (default) or as a global top-K.
+   File order is kept.
+6. Scale boost, then the frame: `p' = k·R·(p − crop centre)` and
+   `Σ' = k²·R Σ Rᵀ`, with R taking `--up` to +y and k = `--size` / (crop
+   half-diagonal).
+7. `Σ = R S Sᵀ Rᵀ`. `cov_scale = max|Σᵢⱼ| / 32767` over all splats. The
+   bbox is the kept splats' centres.
 
 ## Reference renderer
 
@@ -58,9 +73,12 @@ in file order.
   - It sorts stably by a u16 view-depth key, as the C LSD radix sort does.
   - Each table entry is 16 bytes: 12.4 fixed-point centre, bfloat16 conic and
     u8 radius.
-  - The Gaussian falloff comes from a 256-entry u8 exp LUT, and transmittance is u8.
-  - The strip holds the running *average* colour in RGB565, which is scaled by
-    coverage at the end.
+  - The radius reaches where alpha rounds to 0 for the splat's opacity
+    (`EXP_CUT`).
+  - Each pixel is one u32: u8 transmittance plus premultiplied R8G8B8,
+    blended front to back with a saturating add (packed-a). Alpha is
+    `op · 2^-y`, a shift plus a quadratic, with y the Q16 Mahalanobis
+    distance.
   - `scale=2` renders at 160x120 with the focal length halved, then
     pixel-doubles (the interactive path).
 

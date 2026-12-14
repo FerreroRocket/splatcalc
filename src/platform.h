@@ -44,7 +44,7 @@ void platform_sleep_ms(uint32_t ms);
 #define PKEY_DOWN  (1u << 16)
 #define PKEY_PLUS  (1u << 17)
 #define PKEY_MINUS (1u << 18)
-#define PKEY_VAR   (1u << 19)
+#define PKEY_TOOLBOX (1u << 19)
 uint32_t platform_keys(void);
 
 /* Status UI drawn straight to the screen, outside the strip renderer: only

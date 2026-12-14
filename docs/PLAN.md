@@ -74,3 +74,30 @@ output, and a commit. See `CLAUDE.md`.
 - Gate: packed-b passes (38.34 dB min). packed-a is 37.97 on `close`. Both are
   3-3.5 dB closer to the float original than the goldens, which accumulate
   in RGB565.
+
+## 8. Cleanup, then a real scene (built, awaiting a real capture and the device bench)
+- The goldens now come from an 8-bit premultiplied front-to-back reference in
+  splatlib (packed-a's encoding), and the gate is back at >= 38 dB. packed-a
+  scores 53-71 dB, and the quantised scene is 42-47 dB from the float
+  original (it was 38-46).
+- packed-a is the only device raster, and the runtime switch is gone. fixed,
+  packed-b, spans and cutoff were deleted. `base` is a desktop-only reference
+  (`raster_ref.c`), reported by `make test` but not gated. `raster_packed` is
+  `noinline`: with one raster, LTO inlined it into render_frame, and the
+  pixel loop started reloading two values from the stack. The disassembly now
+  matches stage 7 exactly (1 ldr + 1 str).
+- The bench renders 6 fitted orbit poses, so it works on any scene. The
+  microbenchmarks moved to the Toolbox key. The readout shows visible / total
+  splats.
+- The default camera is fitted to the scene bounds (`render_fit_distance`,
+  matched by `splatlib.fit_distance`).
+- Converter for real captures: crop (box, sphere or auto), `--up`, recentre
+  and scale, floater filters, and a budget by opacity x area. A global top-K
+  deleted the subject of the synthetic capture, so the default takes the
+  budget round-robin over voxel cells. Plus `--scale-boost`, `preview.py`
+  sheets, and `make capture`.
+- `make test` also runs `tools/test_convert.py`: a synthetic capture-like
+  scene is converted, each filter is checked against planted labels, and the
+  C render at the fitted camera is checked against splatlib.
+- Next: a real capture, then the device bench on it.
+

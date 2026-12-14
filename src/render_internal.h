@@ -1,5 +1,6 @@
-/* Shared state between render.c (projection, sort, frame) and raster.c
- * (the raster variants). Not part of the public API. */
+/* Shared state between render.c (projection, sort, frame) and the rasters
+ * (raster.c on both targets, raster_ref.c on the desktop only). Not part of
+ * the public API. */
 #ifndef SPLATCALC_RENDER_INTERNAL_H
 #define SPLATCALC_RENDER_INTERNAL_H
 
@@ -16,11 +17,6 @@
 #define A_MAX      252                             /* 0.99 * 255 */
 #define T_STOP     5                               /* t8 <= 5 means T < 0.02 */
 
-/* Fixed-point d for the integer raster: D = d * LUT_SCALE * 2^16, so the LUT
- * index is D >> 16. */
-#define D_FRAC_BITS 16
-#define D_SCALE     (LUT_SCALE * 65536.0f)
-
 /* One visible splat, in render-resolution screen space. 16 bytes. */
 typedef struct {
   int16_t x16, y16;     /* centre, 12.4 fixed-point pixels */
@@ -33,9 +29,6 @@ typedef struct {
 
 extern vis_t render_table[RENDER_TABLE_MAX];
 extern uint16_t render_order[RENDER_TABLE_MAX]; /* sorted: front to back */
-/* u16 variants: transmittance per pixel, carved out of the strip buffer
- * right after the RGB565 pixels. Set by draw_strip for each strip. */
-extern uint8_t *render_tbuf;
 /* EXP_CUT copied to RAM (no flash tables during a frame). */
 extern uint16_t render_exp_cut[256];
 extern uint32_t render_table_len;
@@ -51,24 +44,18 @@ typedef struct {
 } raster_diag_t;
 extern raster_diag_t render_diag;
 
-/* A raster variant walks the sorted table for one strip: render rows
- * [y0, y0 + h), row stride render_w. The caller clears the buffers and
- * finalises.
- * u16 variants: RGB565 running average in px, u8 transmittance in render_tbuf.
- * packed variants: one u32 per pixel, T in bits 24..31 and colour
- * R8 G8 B8 in bits 16..23, 8..15, 0..7 (meaning depends on the variant). */
-typedef void (*raster_fn)(uint16_t *px, int y0, int h);
-typedef void (*raster_packed_fn)(uint32_t *px, int y0, int h);
+/* The raster walks the sorted table for one strip: render rows [y0, y0 + h),
+ * row stride render_w. The caller clears the buffers and finalises. */
+/* Device raster (packed-a): one u32 per pixel, T in bits 24..31 and
+ * premultiplied R8 G8 B8 in bits 16..23, 8..15, 0..7. */
+void raster_packed(uint32_t *px, int y0, int h);
+#ifdef SPLATCALC_REFERENCE
+/* Desktop-only reference (raster_ref.c): RGB565 running average in px, u8
+ * transmittance in tbuf. */
+void raster_base(uint16_t *px, uint8_t *tbuf, int y0, int h);
+#endif
 
-void raster_base(uint16_t *px, int y0, int h);   /* bbox, float d, divides */
-void raster_spans(uint16_t *px, int y0, int h);  /* exact per-row spans, float d */
-void raster_fixed(uint16_t *px, int y0, int h);  /* spans + integer inner loop */
-/* packed-a: premultiplied colour, C += c * alpha * T (no divide). */
-void raster_packed_a(uint32_t *px, int y0, int h);
-/* packed-b: running-average colour, one UDIV per contribution. */
-void raster_packed_b(uint32_t *px, int y0, int h);
-
-/* ---- helpers shared by the variants (inlined, so the RAM copy calls nothing) */
+/* ---- helpers shared by the rasters (inlined) */
 
 static inline __attribute__((always_inline)) int imin(int a, int b) { return a < b ? a : b; }
 static inline __attribute__((always_inline)) int imax(int a, int b) { return a > b ? a : b; }
@@ -93,6 +80,21 @@ static inline __attribute__((always_inline)) float bf16_decode(uint16_t h) {
 /* floor(y / 255) for 0 <= y < 65535, without a divide. */
 static inline __attribute__((always_inline)) unsigned div255(unsigned y) {
   return (y + 1u + (y >> 8)) >> 8;
+}
+
+/* Rows and columns of entry e's box (stored radius) inside the strip. Returns
+ * 0 if it misses the strip. */
+static inline __attribute__((always_inline)) int entry_box(
+    const vis_t *e, int y0, int y1, float *uq, float *vq, int *rx0, int *rx1, int *ry0, int *ry1) {
+  *uq = e->x16 * (1.0f / 16.0f);
+  *vq = e->y16 * (1.0f / 16.0f);
+  const int r = e->radius;
+  *ry0 = imax(imax(0, ifloor(*vq - r)), y0);
+  *ry1 = imin(imin(render_h, iceil(*vq + r) + 1), y1);
+  if (*ry0 >= *ry1) return 0;
+  *rx0 = imax(0, ifloor(*uq - r));
+  *rx1 = imin(render_w, iceil(*uq + r) + 1);
+  return 1;
 }
 
 #endif

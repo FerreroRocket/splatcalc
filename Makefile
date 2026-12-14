@@ -7,6 +7,7 @@
 #   make run       install on a connected calculator (with assets/scene.bin)
 #   make scene     generate the test .ply and convert it to assets/scene.bin
 #   make goldens   render tests/cameras.json poses into tests/golden/*.png (numpy)
+#   make capture   synthetic capture -> convert -> out/capture_preview.png
 
 Q ?= @
 NWLINK     = npx --yes -- nwlink@0.0.19
@@ -29,13 +30,18 @@ TARGET_NWA = target/$(APP).nwa
 DESK_BIN   = $(DESK_DIR)/$(APP)_desktop
 SCENE_BIN  = assets/scene.bin
 SCENE_PLY  = assets/test_scene.ply
+# Converter options for the test scene (the goldens are made with the same).
+# It is synthetic, with no floaters: the isolation filter would only take
+# real splats off the ground disc's rim (-8 dB on the front pose).
+SCENE_ARGS ?= --min-neighbours 0
 CAMERAS    = tests/cameras.json
 CAMERAS_H  = $(GEN_DIR)/cameras.h
 FRAME      = out/frame.ppm
 GOLDEN     = tests/golden/hello.ppm
 
 DEVICE_SRC  = src/viewer.c src/render.c src/raster.c src/microbench.c src/strip.c src/platform_eadk.c
-DESKTOP_SRC = src/app.c src/font.c src/viewer.c src/render.c src/raster.c src/microbench.c src/strip.c src/platform_desktop.c
+# raster_ref.c (the base reference raster) is desktop-only: never on the device.
+DESKTOP_SRC = src/app.c src/font.c src/viewer.c src/render.c src/raster.c src/raster_ref.c src/microbench.c src/strip.c src/platform_desktop.c
 
 WARN = -Wall -Wextra -Werror
 
@@ -119,7 +125,7 @@ run: $(TARGET_NWA)
 
 # ---- Desktop ------------------------------------------------------------------
 SANITIZE ?= -fsanitize=address,undefined -fno-omit-frame-pointer
-DESK_CFLAGS = -std=c11 -O2 -g $(WARN) $(SANITIZE) -I$(GEN_DIR)
+DESK_CFLAGS = -std=c11 -O2 -g $(WARN) $(SANITIZE) -I$(GEN_DIR) -DSPLATCALC_REFERENCE
 
 .PHONY: desktop
 desktop: $(DESK_BIN)
@@ -135,6 +141,7 @@ $(DESK_BIN): $(DESKTOP_SRC) $(wildcard src/*.h src/*.inc) $(CAMERAS_H)
 test: headers desktop
 	$(Q)cmp $(FRAME) $(GOLDEN) && echo "PASS    $(FRAME) matches $(GOLDEN)"
 	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN) --out out
+	$(Q)$(PYTHON) tools/test_convert.py --bin $(DESK_BIN) --out out/convert_test
 
 # Overwrite the golden image with the current desktop output. Look at it first.
 .PHONY: golden
@@ -154,11 +161,18 @@ headers:
 .PHONY: scene
 scene:
 	$(Q)$(PYTHON) tools/make_test_scene.py $(SCENE_PLY)
-	$(Q)$(PYTHON) tools/convert.py $(SCENE_PLY) -o $(SCENE_BIN)
+	$(Q)$(PYTHON) tools/convert.py $(SCENE_PLY) $(SCENE_ARGS) -o $(SCENE_BIN)
+
+# Synthetic capture-like .ply -> converter -> preview sheet (out/capture_preview.png).
+.PHONY: capture
+capture:
+	$(Q)$(PYTHON) tools/make_capture_scene.py out/capture.ply
+	$(Q)$(PYTHON) tools/preview.py out/capture.ply --auto-crop --up -y \
+	  --scene-out out/capture.bin --sheet out/capture_preview.png
 
 .PHONY: goldens
 goldens:
-	$(Q)$(PYTHON) tools/make_golden.py --scene $(SCENE_BIN) --ply $(SCENE_PLY)
+	$(Q)$(PYTHON) tools/make_golden.py --scene $(SCENE_BIN) -- $(SCENE_PLY) $(SCENE_ARGS)
 
 .PHONY: clean
 clean:

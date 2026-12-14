@@ -4,10 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Device viewer. Arrows orbit (yaw/pitch), + / - zoom, OK resets to the
- * current pose, 1-6 jump to a pose, 0 runs the bench (microbenchmarks and
- * every raster variant), Var cycles the raster variant, EXE toggles the
- * fps readout, Back exits. While a navigation
+/* Device viewer. It starts on the home view (the scene bbox fitted to the
+ * frame). Arrows orbit (yaw/pitch), + / - zoom, OK returns home, 1-6 jump to
+ * a test pose, 0 runs the bench (fitted orbit poses, any scene), Toolbox runs
+ * the microbenchmarks, EXE toggles the readout (fps, ms, visible / total
+ * splats), Back exits. While a navigation
  * key is held, frames render at half resolution; on release, one full frame.
  * scene points at read-only scene.bin data (any alignment). */
 void viewer_run(const uint8_t *scene, size_t size);

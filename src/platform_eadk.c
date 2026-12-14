@@ -45,7 +45,7 @@ uint32_t platform_keys(void) {
     {eadk_key_back, PKEY_BACK}, {eadk_key_exe, PKEY_EXE}, {eadk_key_ok, PKEY_OK},
     {eadk_key_left, PKEY_LEFT}, {eadk_key_right, PKEY_RIGHT}, {eadk_key_up, PKEY_UP},
     {eadk_key_down, PKEY_DOWN}, {eadk_key_plus, PKEY_PLUS}, {eadk_key_minus, PKEY_MINUS},
-    {eadk_key_var, PKEY_VAR}};
+    {eadk_key_toolbox, PKEY_TOOLBOX}};
   for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
     if (eadk_keyboard_key_down(s, map[i].key)) k |= map[i].bit;
   }

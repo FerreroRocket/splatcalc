@@ -30,9 +30,11 @@ GS_FIELDS = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
              "rot_0", "rot_1", "rot_2", "rot_3"]
 
 
-def read_ply(path):
+def read_ply(path, fields=None):
     """Read the vertex element of a binary little-endian PLY into a dict of
-    float64 arrays. The vertex element must come first, as it does in 3DGS output."""
+    float64 arrays. The vertex element must come first, as it does in 3DGS output.
+    fields: names to convert (default all); the others are listed in the
+    returned dict's "_names" entry but not loaded."""
     data = Path(path).read_bytes()
     end = data.find(b"end_header\n")
     if not data.startswith(b"ply\n") or end < 0:
@@ -40,6 +42,7 @@ def read_ply(path):
     header = data[:end].decode("ascii").splitlines()
     if "format binary_little_endian 1.0" not in header:
         raise ValueError(f"{path}: only binary_little_endian PLY is supported")
+    wanted = None if fields is None else set(fields)
     count, fields, in_vertex = None, [], False
     for line in header:
         parts = line.split()
@@ -57,7 +60,10 @@ def read_ply(path):
             fields.append((parts[2], "<" + _PLY_TYPES[parts[1]]))
     arr = np.frombuffer(data, dtype=np.dtype(fields), count=count,
                         offset=end + len(b"end_header\n"))
-    return {name: arr[name].astype(np.float64) for name, _ in fields}
+    out = {name: arr[name].astype(np.float64) for name, _ in fields
+           if wanted is None or name in wanted}
+    out["_names"] = [name for name, _ in fields]
+    return out
 
 
 def write_ply(path, cols):
@@ -147,7 +153,11 @@ def rgb565_decode(v):
 
 def read_scene(path):
     """Read scene.bin and return the dequantised scene (float64)."""
-    data = Path(path).read_bytes()
+    return parse_scene(Path(path).read_bytes(), path)
+
+
+def parse_scene(data, path="scene.bin"):
+    """Dequantise scene.bin bytes (float64)."""
     magic, ver, count, *rest = struct.unpack_from(HEADER_FMT, data, 0)
     if magic != MAGIC or ver != VERSION:
         raise ValueError(f"{path}: bad magic/version {magic!r} {ver}")
@@ -196,6 +206,36 @@ def orbit_camera(bmin, bmax, yaw_deg, pitch_deg, distance, fov_y_deg, height=H):
     return Wm, campos, fwd, f, f, D - radius, D + radius
 
 
+FIT_MARGIN = 0.92    # the bbox corners fill at most 92% of the half-width / half-height
+FIT_MIN, FIT_MAX = 0.5, 8.0
+
+
+def fit_distance(bmin, bmax, yaw_deg, pitch_deg, fov_y_deg):
+    """Smallest orbit distance (multiple of the bbox half-diagonal) at which all
+    8 bbox corners are in front of the camera and inside FIT_MARGIN of the
+    320x240 frame. Bisection, 24 steps: the same loop as render_fit_distance()
+    in src/render.c, so device and tools agree."""
+    corners = np.array([[(bmin, bmax)[(k >> i) & 1][i] for i in range(3)] for k in range(8)])
+
+    def fits(dist):
+        Wm, campos, _, fx, fy, _, _ = orbit_camera(bmin, bmax, yaw_deg, pitch_deg, dist, fov_y_deg)
+        t = (corners - campos) @ Wm.T
+        if np.any(t[:, 2] <= 1e-6):
+            return False
+        return bool(np.all(np.abs(fx * t[:, 0] / t[:, 2]) <= FIT_MARGIN * W / 2) and
+                    np.all(np.abs(fy * t[:, 1] / t[:, 2]) <= FIT_MARGIN * H / 2))
+
+    lo, hi = FIT_MIN, FIT_MAX
+    if fits(lo):
+        return lo
+    if not fits(hi):
+        return hi
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (lo, mid) if fits(mid) else (mid, hi)
+    return hi
+
+
 def camera_for(pose, cams, bmin, bmax, height=H):
     return orbit_camera(bmin, bmax, pose["yaw"], pose["pitch"], pose["distance"],
                         cams.get("fov_y", 60.0), height)
@@ -208,6 +248,29 @@ DILATE = 0.3
 ALPHA_MAX = 0.99
 ALPHA_MIN = 1.0 / 255.0
 T_MIN = 0.02
+
+
+def project_float(pos, cov, cam, w=W, h=H):
+    """Vectorised float projection for render(): returns (ok, u, v, conic (N,3), r)."""
+    Wm, campos, _, fx, fy = cam[:5]
+    t = (pos - campos) @ Wm.T
+    x, y, z = t[:, 0], t[:, 1], t[:, 2]
+    ok = z > NEAR
+    z = np.where(ok, z, 1.0)
+    covc = Wm @ cov @ Wm.T
+    J = np.zeros((len(pos), 2, 3))
+    J[:, 0, 0], J[:, 0, 2] = fx / z, -fx * x / (z * z)
+    J[:, 1, 1], J[:, 1, 2] = fy / z, -fy * y / (z * z)
+    s2 = J @ covc @ np.swapaxes(J, 1, 2)
+    a, b, c = s2[:, 0, 0] + DILATE, s2[:, 0, 1], s2[:, 1, 1] + DILATE
+    det = a * c - b * b
+    ok &= det > 0
+    det = np.where(ok, det, 1.0)
+    mid = 0.5 * (a + c)
+    lam = mid + np.sqrt(np.maximum(0.1, mid * mid - det))
+    r = np.ceil(3 * np.sqrt(lam))
+    u, v = fx * x / z + w / 2, fy * y / z + h / 2
+    return ok, u, v, np.stack([c / det, -b / det, a / det], 1), r
 
 
 def render(pos, cov, color, opacity, order, cam):
@@ -223,30 +286,18 @@ def render(pos, cov, color, opacity, order, cam):
       alpha = min(ALPHA_MAX, opacity exp(-0.5 d^T conic d)); skip if < ALPHA_MIN
       C += T alpha c; T *= 1 - alpha; a pixel stops taking splats once T < T_MIN
     """
-    Wm, campos, _, fx, fy = cam[:5]
+    ok, U, V, conic, R = project_float(pos, cov, cam)
     img = np.zeros((H, W, 3))
     T = np.ones((H, W))
-    t = (pos - campos) @ Wm.T
-    covc = Wm @ cov @ Wm.T                     # (N,3,3) camera-space covariance
     for i in order:
-        x, y, z = t[i]
-        if z <= NEAR:
+        if not ok[i]:
             continue
-        J = np.array([[fx / z, 0, -fx * x / (z * z)], [0, fy / z, -fy * y / (z * z)]])
-        s2 = J @ covc[i] @ J.T
-        a, b, c = s2[0, 0] + DILATE, s2[0, 1], s2[1, 1] + DILATE
-        det = a * c - b * b
-        if det <= 0:
-            continue
-        ca, cb, cc = c / det, -b / det, a / det
-        mid = 0.5 * (a + c)
-        lam = mid + math.sqrt(max(0.1, mid * mid - det))
-        r = math.ceil(3 * math.sqrt(lam))
-        u, v = fx * x / z + W / 2, fy * y / z + H / 2
+        u, v, r = U[i], V[i], R[i]
         x0, x1 = max(0, int(math.floor(u - r))), min(W, int(math.ceil(u + r)) + 1)
         y0, y1 = max(0, int(math.floor(v - r))), min(H, int(math.ceil(v + r)) + 1)
         if x0 >= x1 or y0 >= y1:
             continue
+        ca, cb, cc = conic[i]
         dx = (np.arange(x0, x1) + 0.5 - u)[None, :]
         dy = (np.arange(y0, y1) + 0.5 - v)[:, None]
         d = ca * dx * dx + 2 * cb * dx * dy + cc * dy * dy
@@ -271,38 +322,40 @@ def to_rgb8(img):
 
 # ------------------------------------------------------------- device path ----
 #
-# Bit-level specification of src/render.c. The C renderer must make the same
-# decisions, with float32 where C uses float. The render resolution is
-# (w, h) = (W, H) / scale with scale 1 or 2; the focal length scales with h.
+# Bit-level specification of src/render.c + src/raster.c (raster_packed_a).
+# The C renderer must make the same decisions, with float32 where C uses
+# float. The render resolution is (w, h) = (W, H) / scale with scale 1 or 2;
+# the focal length scales with h.
 #
 # 1. Camera: orbit_camera(..., height=h).
 # 2. Project, walking the splats in FILE order (dequantised position and covariance):
+#      cull if icut = EXP_CUT[opacity_u8] == 0 (alpha rounds to 0 everywhere)
 #      t = W (p - campos); cull if t.z <= NEAR
 #      S2 = J W Sigma W^T J^T; a,c += DILATE; det = a c - b^2; cull if det <= 0
 #      conic = (c, -b, a) / det, each stored as bfloat16 (round to nearest even)
-#      lam = mid + sqrt(max(0.1, mid^2 - det)); r = min(ceil(3 sqrt(lam)), R_MAX)
+#      lam = mid + sqrt(max(0.1, mid^2 - det))
+#      r = ceil(sqrt(icut * 9/256 * lam)) if icut < 256 else ceil(3 sqrt(lam)); r = min(r, R_MAX)
 #      u = fx x/z + w/2, v = fy y/z + h/2; cull if u+r < -1, u-r > w+1 (same for v)
 #      x16 = floor(u*16 + 0.5), y16 likewise (12.4 fixed point)
 #      bbox from uq = x16/16: x0 = max(0, floor(uq - r)), x1 = min(w, ceil(uq + r) + 1)
-#      cull if the bbox is empty, or if (opacity_u8 * LUT[0] + 127) / 255 == 0
+#      cull if the bbox is empty
 #      key = clamp(floor((z - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 #      with zmin, zmax = D -/+ R (D = camera distance, R = bbox half-diagonal)
 #    Visible splats go into the table in file order. After TABLE_MAX entries
 #    the rest are dropped and counted.
 # 3. Stable sort by key: equal keys stay in file order (C: LSD radix, 2 x 8 bits).
-# 4. Raster, all integer except d (float32):
+# 4. Raster. Each pixel is one u32: T (u8, starts at 255) and premultiplied
+#    R8 G8 B8 (start at 0). Front to back, for each pixel of the bbox:
 #      dx = px + 0.5 - uq, dy = py + 0.5 - vq
-#      d = ca*dx*dx + 2*cb*dx*dy + cc*dy*dy (evaluated left to right)
-#      i = int(max(d, 0) * LUT_SCALE); skip if i >= LUT_SIZE
-#      a8 = min((opacity_u8 * LUT[i] + 127) / 255, A_MAX); skip if a8 == 0
-#      skip if t8 <= T_STOP (T < 0.02); t8 starts at 255
-#      w = a8 * t8; t8' = (t8 * (255 - a8) + 127) / 255
-#    The strip holds the running AVERAGE colour of what has been blended so far
-#    (adding each contribution straight into RGB565 loses ~10 dB to rounding):
-#      den = 255 * max(255 - t8', 1)
-#      per channel: num = (c - cbar) * w; cbar += sign(num) * ((|num| + den/2) / den),
-#      clamped to the channel range
-#    After the last splat, per pixel: ch = (cbar * (255 - t8) + 127) / 255.
+#      d = ca*dx*dx + 2*cb*dx*dy + cc*dy*dy (float32; C forward-differences it in Q16)
+#      y = trunc(d * Y_SCALE) (Q16 of d/2 log2 e, so exp(-d/2) = 2^-y), y = max(y, 0)
+#      skip if y >= ycut = trunc(icut * 9/256 * Y_SCALE)
+#      a = alpha_q(y, op) (2^-y as shift + quadratic); skip if a == 0; a = min(a, A_MAX)
+#      skip if T <= T_STOP (T < 0.02)
+#      w8 = (a * T * 258 + 32768) >> 16                (~ a T / 255^2, Q8)
+#      per channel: C = min(255, C + ((c8 * w8 + 128) >> 8))   (c8: RGB565 bit-replicated)
+#      T = (T * (255 - a) + 127) // 255
+#    Output: RGB565 with r5 = (R * 31 + 127) // 255, g6 = (G * 63 + 127) // 255, b5 likewise.
 # 5. scale 2: each pixel is pushed as a 2x2 block.
 
 TABLE_MAX = 4960     # must equal RENDER_TABLE_MAX in src/budget.h
@@ -314,6 +367,31 @@ A_MAX = 252          # 0.99 * 255
 T_STOP = 5           # t8 <= 5 means T < 0.02
 EXP_LUT = np.array([round(255 * math.exp(-0.5 * (i + 0.5) * D_MAX / LUT_SIZE))
                     for i in range(LUT_SIZE)], dtype=np.int64)
+
+
+def _exp_cut():
+    """EXP_CUT[op]: first LUT index where (op * EXP_LUT[i] + 127) // 255 == 0
+    (LUT_SIZE = never). Defines how far a splat of opacity op reaches."""
+    cut = []
+    for op in range(256):
+        i = 0
+        while i < LUT_SIZE and (op * int(EXP_LUT[i]) + 127) // 255 > 0:
+            i += 1
+        cut.append(i)
+    return np.array(cut, dtype=np.int64)
+
+
+EXP_CUT = _exp_cut()
+Y_SCALE = np.float32(np.float32(0.5) * np.float32(1.44269504) * np.float32(65536.0))
+EXP2_C1, EXP2_C2 = 22025, 5641   # 2^-f ~ 1 - C1 f + C2 f^2 (Q15)
+
+
+def alpha_q(y, op):
+    """alpha in 0..255 (before the A_MAX clamp) for y >= 0 in Q16: op * 2^-(y/65536)."""
+    n, f = y >> 16, y & 0xFFFF
+    t = (EXP2_C2 * f) >> 16
+    q = 32768 - ((f * (EXP2_C1 - t)) >> 16)
+    return (((op * q) >> n) + 16384) >> 15
 
 
 def bf16_encode(x):
@@ -329,9 +407,11 @@ def project_device(scene, cam, w=W, h=H):
     """Steps 2 and 3. Returns (table dict of arrays in sorted order, stats)."""
     Wm, campos, _, fx, fy, zmin, zmax = cam
     pos, cov = scene["pos"], scene["cov"]
+    op = scene["opacity_u8"]
+    icut = EXP_CUT[op]
     t = (pos - campos) @ Wm.T
     x, y, z = t[:, 0], t[:, 1], t[:, 2]
-    ok = z > NEAR
+    ok = (icut > 0) & (z > NEAR)
     z = np.where(ok, z, 1.0)
     covc = Wm @ cov @ Wm.T
     J = np.zeros((len(pos), 2, 3))
@@ -347,7 +427,8 @@ def project_device(scene, cam, w=W, h=H):
     conic = bf16_encode(np.stack([c / det, -b / det, a / det], 1))
     mid = 0.5 * (a + c)
     lam = mid + np.sqrt(np.maximum(0.1, mid * mid - det))
-    r = np.minimum(np.ceil(3 * np.sqrt(lam)), R_MAX)
+    r_cut = np.ceil(np.sqrt(icut * (D_MAX / LUT_SIZE) * lam))
+    r = np.minimum(np.where(icut < LUT_SIZE, r_cut, np.ceil(3 * np.sqrt(lam))), R_MAX)
     u, v = fx * x / z + w / 2, fy * y / z + h / 2
     ok &= (u + r >= -1) & (u - r <= w + 1) & (v + r >= -1) & (v - r <= h + 1)
     u, v = np.where(ok, u, 0), np.where(ok, v, 0)
@@ -355,8 +436,6 @@ def project_device(scene, cam, w=W, h=H):
     uq, vq = x16 / 16, y16 / 16
     ok &= (np.minimum(w, np.ceil(uq + r) + 1) > np.maximum(0, np.floor(uq - r)))
     ok &= (np.minimum(h, np.ceil(vq + r) + 1) > np.maximum(0, np.floor(vq - r)))
-    op = scene["opacity_u8"]
-    ok &= (op * EXP_LUT[0] + 127) // 255 > 0
     key = np.clip(np.floor((t[:, 2] - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 
     vis = np.nonzero(ok)[0]
@@ -372,10 +451,12 @@ def project_device(scene, cam, w=W, h=H):
 
 def raster_device(table, w=W, h=H):
     """Step 4. Returns the RGB565 frame (h,w) as uint16."""
-    C = np.zeros((h, w, 3), np.int64)          # running-average colour, RGB565 channels
+    C = np.zeros((h, w, 3), np.int64)          # premultiplied colour, 8 bits per channel
     T8 = np.full((h, w), 255, np.int64)
     conic = bf16_decode(table["conic"])
     half, two = np.float32(0.5), np.float32(2)
+    ystep = np.float32(D_MAX / LUT_SIZE)
+    rgb8 = rgb565_decode(table["rgb565"]).astype(np.int64)
     for n in range(len(table["key"])):
         uq, vq = np.float32(table["x16"][n] / 16), np.float32(table["y16"][n] / 16)
         r = int(table["r"][n])
@@ -385,24 +466,22 @@ def raster_device(table, w=W, h=H):
         dy = (np.arange(y0, y1).astype(np.float32) + half - vq)[:, None]
         ca, cb, cc = conic[n]
         d = ca * dx * dx + two * cb * dx * dy + cc * dy * dy
-        i = (np.maximum(d, np.float32(0)) * LUT_SCALE).astype(np.int64)
-        inside = i < LUT_SIZE
-        a8 = np.minimum((table["op"][n] * EXP_LUT[np.minimum(i, LUT_SIZE - 1)] + 127) // 255, A_MAX)
+        op = int(table["op"][n])
+        ycut = int(np.float32(np.float32(EXP_CUT[op]) * ystep) * Y_SCALE)
+        y = np.maximum(np.trunc(np.minimum(d * Y_SCALE, np.float32(2 ** 30))).astype(np.int64), 0)
+        inside = y < ycut
+        a = np.minimum(alpha_q(np.minimum(y, ycut), op), A_MAX)
         t8 = T8[y0:y1, x0:x1]
-        live = inside & (a8 > 0) & (t8 > T_STOP)
-        wgt = np.where(live, a8 * t8, 0)
-        tn = np.where(live, (t8 * (255 - a8) + 127) // 255, t8)
-        den = 255 * np.maximum(255 - tn, 1)
-        p = int(table["rgb565"][n])
+        live = inside & (a > 0) & (t8 > T_STOP)
+        w8 = (a * t8 * 258 + 32768) >> 16
         Cw = C[y0:y1, x0:x1]
-        for ch, val, mx in ((0, p >> 11, 31), (1, (p >> 5) & 63, 63), (2, p & 31, 31)):
-            num = (val - Cw[..., ch]) * wgt
-            step = (np.abs(num) + den // 2) // den       # round half away from zero
-            Cw[..., ch] = np.clip(Cw[..., ch] + np.sign(num) * step, 0, mx)
-        T8[y0:y1, x0:x1] = tn
-    o = 255 - T8
-    C = (C * o[..., None] + 127) // 255             # finalise: scale by coverage
-    return ((C[..., 0] << 11) | (C[..., 1] << 5) | C[..., 2]).astype(np.uint16)
+        add = (rgb8[n][None, None, :] * w8[..., None] + 128) >> 8
+        Cw[...] = np.where(live[..., None], np.minimum(Cw + add, 255), Cw)
+        T8[y0:y1, x0:x1] = np.where(live, (t8 * (255 - a) + 127) // 255, t8)
+    r5 = (C[..., 0] * 31 + 127) // 255
+    g6 = (C[..., 1] * 63 + 127) // 255
+    b5 = (C[..., 2] * 31 + 127) // 255
+    return ((r5 << 11) | (g6 << 5) | b5).astype(np.uint16)
 
 
 def render_quantised(scene, pose, cams, stats=None, scale=1):
@@ -425,7 +504,7 @@ def render_original(act, pose, cams, bmin, bmax):
     Wm, campos = cam[0], cam[1]
     depth = (act["pos"] - campos) @ Wm[2]
     order = np.argsort(depth, kind="stable")
-    cov = covariance(act["scale"], act["quat"])
+    cov = act["cov"] if "cov" in act else covariance(act["scale"], act["quat"])
     return to_rgb8(render(act["pos"], cov, act["color"], act["opacity"], order, cam))
 
 
@@ -477,6 +556,32 @@ def read_ppm(path):
         raise ValueError(f"{path}: not an 8-bit P6 PPM")
     w, h = int(parts[1]), int(parts[2])
     return np.frombuffer(parts[4][:w * h * 3], np.uint8).reshape(h, w, 3).copy()
+
+
+# ------------------------------------------------------ comparison sheet ----
+
+SHEET_GAP, SHEET_LABEL = 4, 12
+
+
+def compare_sheet(titles, rows):
+    """rows: [(label, [320x240 rgb8 images, one per title])]. Returns the sheet:
+    column titles on top, then one labelled row of images per entry."""
+    cols = len(titles)
+    sheet = np.full((SHEET_LABEL + len(rows) * (H + SHEET_LABEL + SHEET_GAP) + SHEET_GAP,
+                     cols * W + (cols + 1) * SHEET_GAP, 3), 32, np.uint8)
+    for c, title in enumerate(titles):
+        draw_text(sheet, SHEET_GAP + c * (W + SHEET_GAP) + 2, 3, title)
+    for r, (label, imgs) in enumerate(rows):
+        y = SHEET_LABEL + r * (H + SHEET_LABEL + SHEET_GAP) + SHEET_LABEL
+        draw_text(sheet, SHEET_GAP + 2, y - SHEET_LABEL + 3, label)
+        for c, img in enumerate(imgs):
+            x = SHEET_GAP + c * (W + SHEET_GAP)
+            sheet[y:y + H, x:x + W] = img
+    return sheet
+
+
+def abs_diff_x4(a, b):
+    return np.clip(np.abs(a.astype(int) - b.astype(int)) * 4, 0, 255).astype(np.uint8)
 
 
 # ------------------------------------------- labels (reuses src/font.c) ----
