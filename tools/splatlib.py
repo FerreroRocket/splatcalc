@@ -118,22 +118,14 @@ def cov_from6(c6):
                      np.stack([xz, yz, zz], -1)], -2)
 
 
-def fibonacci_dirs(n):
-    i = np.arange(n) + 0.5
-    y = 1 - 2 * i / n
-    r = np.sqrt(1 - y * y)
-    phi = i * math.pi * (3 - math.sqrt(5))
-    return np.stack([np.cos(phi) * r, y, np.sin(phi) * r], -1)
-
-
 # ------------------------------------------------------------ scene.bin ----
 
 MAGIC = b"SPLT"
-VERSION = 1
-HEADER_FMT = "<4sHHHH3f3ff"          # 40 bytes, then f32 dirs[num_dirs][3]
+VERSION = 2
+HEADER_FMT = "<4sHH3f3ff"            # 36 bytes, then the splats
 SPLAT_DTYPE = np.dtype([("pos", "<i2", 3), ("cov", "<i2", 6),
                         ("rgb565", "<u2"), ("opacity", "u1"), ("pad", "u1", 3)])
-assert struct.calcsize(HEADER_FMT) == 40 and SPLAT_DTYPE.itemsize == 24
+assert struct.calcsize(HEADER_FMT) == 36 and SPLAT_DTYPE.itemsize == 24
 
 Q = 32767
 
@@ -156,23 +148,18 @@ def rgb565_decode(v):
 def read_scene(path):
     """Read scene.bin and return the dequantised scene (float64)."""
     data = Path(path).read_bytes()
-    magic, ver, count, nd, _, *rest = struct.unpack_from(HEADER_FMT, data, 0)
+    magic, ver, count, *rest = struct.unpack_from(HEADER_FMT, data, 0)
     if magic != MAGIC or ver != VERSION:
         raise ValueError(f"{path}: bad magic/version {magic!r} {ver}")
     bmin, bmax, cov_scale = np.array(rest[0:3]), np.array(rest[3:6]), rest[6]
-    off = 40
-    dirs = np.frombuffer(data, "<f4", nd * 3, off).reshape(nd, 3).astype(np.float64)
-    off += nd * 12
+    off = struct.calcsize(HEADER_FMT)
     sp = np.frombuffer(data, SPLAT_DTYPE, count, off)
     off += count * SPLAT_DTYPE.itemsize
-    order = np.frombuffer(data, "<u2", nd * count, off).reshape(nd, count)
-    off += nd * count * 2
     if off != len(data):
         raise ValueError(f"{path}: size mismatch ({off} expected, {len(data)} found)")
     center, half = (bmin + bmax) / 2, (bmax - bmin) / 2
     return {
-        "count": count, "num_dirs": nd, "bbox_min": bmin, "bbox_max": bmax,
-        "cov_scale": cov_scale, "dirs": dirs, "order": order.astype(np.int64),
+        "count": count, "bbox_min": bmin, "bbox_max": bmax, "cov_scale": cov_scale,
         "pos": center + sp["pos"].astype(np.float64) / Q * half,
         "cov": cov_from6(sp["cov"].astype(np.float64) * cov_scale),
         "color": rgb565_decode(sp["rgb565"]).astype(np.float64) / 255.0,
@@ -188,7 +175,7 @@ def load_cameras(path):
     return json.loads(Path(path).read_text())
 
 
-def orbit_camera(bmin, bmax, yaw_deg, pitch_deg, distance, fov_y_deg):
+def orbit_camera(bmin, bmax, yaw_deg, pitch_deg, distance, fov_y_deg, height=H):
     """Orbit around the bbox centre with y up. distance is a multiple of the
     bbox half-diagonal. Camera space is x right, y down, z forward.
     Returns (W 3x3 world-to-camera rotation, campos, forward, fx, fy, zmin, zmax),
@@ -204,14 +191,14 @@ def orbit_camera(bmin, bmax, yaw_deg, pitch_deg, distance, fov_y_deg):
     right /= np.linalg.norm(right)
     up = np.cross(right, fwd)
     Wm = np.stack([right, -up, fwd])
-    f = 0.5 * H / math.tan(math.radians(fov_y_deg) / 2)
+    f = 0.5 * height / math.tan(math.radians(fov_y_deg) / 2)
     D = distance * radius
     return Wm, campos, fwd, f, f, D - radius, D + radius
 
 
-def camera_for(pose, cams, bmin, bmax):
+def camera_for(pose, cams, bmin, bmax, height=H):
     return orbit_camera(bmin, bmax, pose["yaw"], pose["pitch"], pose["distance"],
-                        cams.get("fov_y", 60.0))
+                        cams.get("fov_y", 60.0), height)
 
 
 # ----------------------------------------------------------- rasteriser ----
@@ -221,10 +208,6 @@ DILATE = 0.3
 ALPHA_MAX = 0.99
 ALPHA_MIN = 1.0 / 255.0
 T_MIN = 0.02
-
-
-def nearest_dir(dirs, fwd):
-    return int(np.argmax(dirs @ fwd))
 
 
 def render(pos, cov, color, opacity, order, cam):
@@ -286,30 +269,31 @@ def to_rgb8(img):
     return np.round(np.clip(img, 0, 1) * 255).astype(np.uint8)
 
 
-# ------------------------------------------------- device path (stage 3) ----
+# ------------------------------------------------------------- device path ----
 #
 # Bit-level specification of src/render.c. The C renderer must make the same
-# decisions, with float32 where C uses float. Steps:
+# decisions, with float32 where C uses float. The render resolution is
+# (w, h) = (W, H) / scale with scale 1 or 2; the focal length scales with h.
 #
-# 1. Camera: orbit_camera(). Sort direction k = argmax(dirs . forward).
-# 2. Project, walking order[k] (dequantised position and covariance):
+# 1. Camera: orbit_camera(..., height=h).
+# 2. Project, walking the splats in FILE order (dequantised position and covariance):
 #      t = W (p - campos); cull if t.z <= NEAR
 #      S2 = J W Sigma W^T J^T; a,c += DILATE; det = a c - b^2; cull if det <= 0
 #      conic = (c, -b, a) / det, each stored as bfloat16 (round to nearest even)
 #      lam = mid + sqrt(max(0.1, mid^2 - det)); r = min(ceil(3 sqrt(lam)), R_MAX)
-#      u = fx x/z + W/2, v = fy y/z + H/2; cull if u+r < -1, u-r > W+1 (same for v)
+#      u = fx x/z + w/2, v = fy y/z + h/2; cull if u+r < -1, u-r > w+1 (same for v)
 #      x16 = floor(u*16 + 0.5), y16 likewise (12.4 fixed point)
-#      bbox from uq = x16/16: x0 = max(0, floor(uq - r)), x1 = min(W, ceil(uq + r) + 1)
+#      bbox from uq = x16/16: x0 = max(0, floor(uq - r)), x1 = min(w, ceil(uq + r) + 1)
 #      cull if the bbox is empty, or if (opacity_u8 * LUT[0] + 127) / 255 == 0
 #      key = clamp(floor((z - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 #      with zmin, zmax = D -/+ R (D = camera distance, R = bbox half-diagonal)
-#    Visible splats go into the table in walk order. After TABLE_MAX entries
+#    Visible splats go into the table in file order. After TABLE_MAX entries
 #    the rest are dropped and counted.
-# 3. Stable insertion sort of the table by key. Moves = element shifts.
+# 3. Stable sort by key: equal keys stay in file order (C: LSD radix, 2 x 8 bits).
 # 4. Raster, all integer except d (float32):
 #      dx = px + 0.5 - uq, dy = py + 0.5 - vq
 #      d = ca*dx*dx + 2*cb*dx*dy + cc*dy*dy (evaluated left to right)
-#      skip unless 0 <= ... : i = int(max(d, 0) * LUT_SCALE); skip if i >= LUT_SIZE
+#      i = int(max(d, 0) * LUT_SCALE); skip if i >= LUT_SIZE
 #      a8 = min((opacity_u8 * LUT[i] + 127) / 255, A_MAX); skip if a8 == 0
 #      skip if t8 <= T_STOP (T < 0.02); t8 starts at 255
 #      w = a8 * t8; t8' = (t8 * (255 - a8) + 127) / 255
@@ -319,8 +303,9 @@ def to_rgb8(img):
 #      per channel: num = (c - cbar) * w; cbar += sign(num) * ((|num| + den/2) / den),
 #      clamped to the channel range
 #    After the last splat, per pixel: ch = (cbar * (255 - t8) + 127) / 255.
+# 5. scale 2: each pixel is pushed as a 2x2 block.
 
-TABLE_MAX = 5000
+TABLE_MAX = 4320     # must equal RENDER_TABLE_MAX in src/budget.h
 R_MAX = 255
 D_MAX = 9.0
 LUT_SIZE = 256
@@ -340,16 +325,16 @@ def bf16_decode(h):
     return (np.asarray(h, dtype=np.uint32) << 16).view(np.float32)
 
 
-def project_device(scene, cam, order):
+def project_device(scene, cam, w=W, h=H):
     """Steps 2 and 3. Returns (table dict of arrays in sorted order, stats)."""
     Wm, campos, _, fx, fy, zmin, zmax = cam
-    pos, cov = scene["pos"][order], scene["cov"][order]
+    pos, cov = scene["pos"], scene["cov"]
     t = (pos - campos) @ Wm.T
     x, y, z = t[:, 0], t[:, 1], t[:, 2]
     ok = z > NEAR
     z = np.where(ok, z, 1.0)
     covc = Wm @ cov @ Wm.T
-    J = np.zeros((len(order), 2, 3))
+    J = np.zeros((len(pos), 2, 3))
     J[:, 0, 0] = fx / z
     J[:, 0, 2] = -fx * x / (z * z)
     J[:, 1, 1] = fy / z
@@ -363,14 +348,14 @@ def project_device(scene, cam, order):
     mid = 0.5 * (a + c)
     lam = mid + np.sqrt(np.maximum(0.1, mid * mid - det))
     r = np.minimum(np.ceil(3 * np.sqrt(lam)), R_MAX)
-    u, v = fx * x / z + W / 2, fy * y / z + H / 2
-    ok &= (u + r >= -1) & (u - r <= W + 1) & (v + r >= -1) & (v - r <= H + 1)
+    u, v = fx * x / z + w / 2, fy * y / z + h / 2
+    ok &= (u + r >= -1) & (u - r <= w + 1) & (v + r >= -1) & (v - r <= h + 1)
     u, v = np.where(ok, u, 0), np.where(ok, v, 0)
     x16, y16 = np.floor(u * 16 + 0.5), np.floor(v * 16 + 0.5)
     uq, vq = x16 / 16, y16 / 16
-    ok &= (np.minimum(W, np.ceil(uq + r) + 1) > np.maximum(0, np.floor(uq - r)))
-    ok &= (np.minimum(H, np.ceil(vq + r) + 1) > np.maximum(0, np.floor(vq - r)))
-    op = scene["opacity_u8"][order]
+    ok &= (np.minimum(w, np.ceil(uq + r) + 1) > np.maximum(0, np.floor(uq - r)))
+    ok &= (np.minimum(h, np.ceil(vq + r) + 1) > np.maximum(0, np.floor(vq - r)))
+    op = scene["opacity_u8"]
     ok &= (op * EXP_LUT[0] + 127) // 255 > 0
     key = np.clip(np.floor((t[:, 2] - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 
@@ -379,36 +364,23 @@ def project_device(scene, cam, order):
     vis = vis[:TABLE_MAX]
     table = {"x16": x16[vis].astype(np.int64), "y16": y16[vis].astype(np.int64),
              "r": r[vis].astype(np.int64), "conic": conic[vis], "key": key[vis].astype(np.int64),
-             "rgb565": scene["rgb565"][order][vis], "op": op[vis]}
-
-    # Stable insertion sort by key, counting element shifts (as the C does).
-    keys = table["key"].tolist()
-    idx = list(range(len(keys)))
-    moves = 0
-    for i in range(1, len(keys)):
-        k, j0 = keys[i], idx[i]
-        j = i
-        while j > 0 and keys[j - 1] > k:
-            keys[j] = keys[j - 1]
-            idx[j] = idx[j - 1]
-            j -= 1
-        moves += i - j
-        keys[j], idx[j] = k, j0
+             "rgb565": scene["rgb565"][vis], "op": op[vis]}
+    idx = np.argsort(table["key"], kind="stable")
     table = {name: arr[idx] for name, arr in table.items()}
-    return table, {"visible": len(vis), "dropped": dropped, "moves": moves}
+    return table, {"visible": len(vis), "dropped": dropped}
 
 
-def raster_device(table):
-    """Step 4. Returns the RGB565 frame (H,W) as uint16."""
-    C = np.zeros((H, W, 3), np.int64)          # running-average colour, RGB565 channels
-    T8 = np.full((H, W), 255, np.int64)
+def raster_device(table, w=W, h=H):
+    """Step 4. Returns the RGB565 frame (h,w) as uint16."""
+    C = np.zeros((h, w, 3), np.int64)          # running-average colour, RGB565 channels
+    T8 = np.full((h, w), 255, np.int64)
     conic = bf16_decode(table["conic"])
     half, two = np.float32(0.5), np.float32(2)
     for n in range(len(table["key"])):
         uq, vq = np.float32(table["x16"][n] / 16), np.float32(table["y16"][n] / 16)
         r = int(table["r"][n])
-        x0, x1 = max(0, math.floor(uq - r)), min(W, math.ceil(uq + r) + 1)
-        y0, y1 = max(0, math.floor(vq - r)), min(H, math.ceil(vq + r) + 1)
+        x0, x1 = max(0, math.floor(uq - r)), min(w, math.ceil(uq + r) + 1)
+        y0, y1 = max(0, math.floor(vq - r)), min(h, math.ceil(vq + r) + 1)
         dx = (np.arange(x0, x1).astype(np.float32) + half - uq)[None, :]
         dy = (np.arange(y0, y1).astype(np.float32) + half - vq)[:, None]
         ca, cb, cc = conic[n]
@@ -418,13 +390,13 @@ def raster_device(table):
         a8 = np.minimum((table["op"][n] * EXP_LUT[np.minimum(i, LUT_SIZE - 1)] + 127) // 255, A_MAX)
         t8 = T8[y0:y1, x0:x1]
         live = inside & (a8 > 0) & (t8 > T_STOP)
-        w = np.where(live, a8 * t8, 0)
+        wgt = np.where(live, a8 * t8, 0)
         tn = np.where(live, (t8 * (255 - a8) + 127) // 255, t8)
         den = 255 * np.maximum(255 - tn, 1)
         p = int(table["rgb565"][n])
         Cw = C[y0:y1, x0:x1]
         for ch, val, mx in ((0, p >> 11, 31), (1, (p >> 5) & 63, 63), (2, p & 31, 31)):
-            num = (val - Cw[..., ch]) * w
+            num = (val - Cw[..., ch]) * wgt
             step = (np.abs(num) + den // 2) // den       # round half away from zero
             Cw[..., ch] = np.clip(Cw[..., ch] + np.sign(num) * step, 0, mx)
         T8[y0:y1, x0:x1] = tn
@@ -433,15 +405,17 @@ def raster_device(table):
     return ((C[..., 0] << 11) | (C[..., 1] << 5) | C[..., 2]).astype(np.uint16)
 
 
-def render_quantised(scene, pose, cams, stats=None):
-    """Device path: quantised data, nearest stored order refined per view,
-    integer blending into RGB565. Returns (rgb8 image, direction index)."""
-    cam = camera_for(pose, cams, scene["bbox_min"], scene["bbox_max"])
-    k = nearest_dir(scene["dirs"], cam[2])
-    table, st = project_device(scene, cam, scene["order"][k])
+def render_quantised(scene, pose, cams, stats=None, scale=1):
+    """Device path: quantised data, file order + stable depth sort, integer
+    blending into RGB565. scale 2 renders at half resolution and pixel-doubles.
+    Returns the 320x240 rgb8 image."""
+    w, h = W // scale, H // scale
+    cam = camera_for(pose, cams, scene["bbox_min"], scene["bbox_max"], height=h)
+    table, st = project_device(scene, cam, w, h)
     if stats is not None:
-        stats.update(st, dir=k)
-    return rgb565_decode(raster_device(table)), k
+        stats.update(st)
+    img = rgb565_decode(raster_device(table, w, h))
+    return img.repeat(scale, axis=0).repeat(scale, axis=1)
 
 
 def render_original(act, pose, cams, bmin, bmax):

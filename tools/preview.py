@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reference renderer: render scene.bin as the device will.
 
-It reads only the quantised file (dequantised first) and uses the nearest
-stored sort order. The output goes through RGB565, as on the screen. With
+It reads only the quantised file (dequantised first) and sorts like the
+device (u16 depth key, stable, file order for ties). The output goes through RGB565, as on the screen. With
 --ply it also renders the original float scene with an exact per-view sort,
 and prints the PSNR.
 
@@ -28,6 +28,8 @@ def main():
     ap.add_argument("--distance", type=float, default=2.2, help="multiple of bbox half-diagonal")
     ap.add_argument("--fov", type=float, default=60.0, help="vertical FOV in degrees")
     ap.add_argument("--ply", help="original .ply to render for comparison")
+    ap.add_argument("--scale", type=int, choices=(1, 2), default=1,
+                    help="2 = half resolution, pixel-doubled (the interactive path)")
     ap.add_argument("-o", "--out", default="out/preview.png")
     args = ap.parse_args()
 
@@ -43,9 +45,10 @@ def main():
     scene = read_scene(args.scene)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    q, k = render_quantised(scene, pose, cams)
+    st = {}
+    q = render_quantised(scene, pose, cams, st, scale=args.scale)
     write_png(out, q)
-    print(f"{out}: {scene['count']} splats, sort direction {k}/{scene['num_dirs']}")
+    print(f"{out}: {scene['count']} splats, {st['visible']} visible, {st['dropped']} dropped")
 
     if args.ply:
         ref = render_original(activate(read_ply(args.ply)), pose, cams,

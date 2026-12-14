@@ -1,20 +1,39 @@
 #!/usr/bin/env python3
-"""Stage 3 test: render every pose in tests/cameras.json with the desktop C
-renderer and compare it with tests/golden/<pose>.png (the numpy reference).
-It PASSES when every pose reaches --min-psnr. Also checks that src/exp_lut.h
-matches splatlib.
+"""Render test: render every pose in tests/cameras.json with the desktop C
+renderer, at full resolution against tests/golden/<pose>.png and at half
+resolution (pixel-doubled) against tests/golden/<pose>_lo.png. Both come
+from the numpy reference. It PASSES when every image reaches --min-psnr.
+Also checks that src/exp_lut.h and splatlib.TABLE_MAX match the C side, and
+prints the raster diagnostics.
 
 Usage: python3 tools/check_render.py [--bin build/desktop/splatcalc_desktop]
            [--scene assets/scene.bin] [--cameras tests/cameras.json]
            [--golden tests/golden] [--out out] [--min-psnr 38]
 """
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from gen_exp_lut import render_header
-from splatlib import load_cameras, psnr, read_png, read_ppm
+from splatlib import H, TABLE_MAX, W, load_cameras, psnr, read_png, read_ppm
+
+
+def run(args, pose, fov, scale):
+    suffix = "" if scale == 1 else "_lo"
+    out = Path(args.out) / f"{pose['name']}{suffix}.ppm"
+    cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--scale", str(scale), "--cam",
+           str(pose["yaw"]), str(pose["pitch"]), str(pose["distance"]), fov]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None, None, res.stderr.strip()
+    lines = res.stdout.splitlines()
+    st = {k: int(v) for k, v in (kv.split("=") for kv in
+                                  next(l for l in lines if l.startswith("stats ")).split()[1:])}
+    bufs = next((l for l in lines if l.startswith("buffers ")), "")
+    p = psnr(read_ppm(out), read_png(Path(args.golden) / f"{pose['name']}{suffix}.png"))
+    return st, p, bufs
 
 
 def main():
@@ -31,34 +50,43 @@ def main():
     if Path("src/exp_lut.h").read_text() != render_header():
         print("FAIL    src/exp_lut.h is stale: run python3 tools/gen_exp_lut.py")
         ok = False
+    m = re.search(r"#define RENDER_TABLE_MAX\s+(\d+)", Path("src/budget.h").read_text())
+    if not m or int(m.group(1)) != TABLE_MAX:
+        print(f"FAIL    RENDER_TABLE_MAX in src/budget.h != splatlib.TABLE_MAX ({TABLE_MAX})")
+        ok = False
 
     cams = load_cameras(args.cameras)
     fov = str(cams.get("fov_y", 60.0))
     Path(args.out).mkdir(parents=True, exist_ok=True)
-    print(f"{'pose':<10} {'PSNR dB':>8} {'dir':>4} {'visible':>8} {'dropped':>8} {'moves':>8}"
-          f" {'proj ms':>8} {'sort ms':>8} {'rast ms':>8} {'push ms':>8}")
-    sort_name = "?"
+    print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
+          f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
+    diag = []
+    bufs = ""
     for pose in cams["poses"]:
-        out = Path(args.out) / f"{pose['name']}.ppm"
-        cmd = [args.bin, "--scene", args.scene, "--out", str(out), "--cam",
-               str(pose["yaw"]), str(pose["pitch"]), str(pose["distance"]), fov]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print(f"{pose['name']:<10} FAIL: {res.stderr.strip()}")
+        st, p_full, bufs = run(args, pose, fov, 1)
+        st_lo, p_lo, err = run(args, pose, fov, 2)
+        if st is None or st_lo is None:
+            print(f"{pose['name']:<10} FAIL: {bufs if st is None else err}")
             ok = False
             continue
-        line = next(l for l in res.stdout.splitlines() if l.startswith("stats "))
-        st = {k: (v if k == "sort" else int(v)) for k, v in (kv.split("=") for kv in line.split()[1:])}
-        sort_name = st["sort"]
-        p = psnr(read_ppm(out), read_png(Path(args.golden) / f"{pose['name']}.png"))
-        flag = "" if p >= args.min_psnr else "  < FAIL"
-        ok &= p >= args.min_psnr
-        d = "-" if st["dir"] < 0 else st["dir"]
-        print(f"{pose['name']:<10} {p:>8.2f} {d:>4} {st['visible']:>8} {st['dropped']:>8}"
-              f" {st['moves']:>8} {st['project_us'] / 1000:>8.2f} {st['sort_us'] / 1000:>8.2f}"
-              f" {st['raster_us'] / 1000:>8.2f} {st['push_us'] / 1000:>8.2f}{flag}")
+        bad = p_full < args.min_psnr or p_lo < args.min_psnr
+        ok &= not bad
+        print(f"{pose['name']:<10} {p_full:>8.2f} {p_lo:>8.2f} {st['visible']:>7} {st['dropped']:>5}"
+              f" {st['project_us'] / 1000:>6.2f} {st['sort_us'] / 1000:>6.2f}"
+              f" {st['raster_us'] / 1000:>6.2f} {st['push_us'] / 1000:>6.2f}"
+              f"{'  < FAIL' if bad else ''}")
+        diag.append((pose["name"], st))
+
+    print(f"\n{'pose':<10} {'overlaps':>8} {'px_bbox':>8} {'saturated':>9} {'contribs':>8}"
+          f" {'term %':>6} {'ns/px':>6} {'area':>6}   (full res)")
+    for name, st in diag:
+        ns = st["raster_us"] * 1000 / st["px_bbox"] if st["px_bbox"] else 0
+        area = st["bbox_area"] / st["visible"] if st["visible"] else 0
+        print(f"{name:<10} {st['overlaps']:>8} {st['px_bbox']:>8} {st['px_saturated']:>9}"
+              f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f} {area:>6.0f}")
+    print(bufs)
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
-    print(f"{'PASS' if ok else 'FAIL'}    C renderer, sort {sort_name}, vs tests/golden (min {args.min_psnr} dB)")
+    print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden, full and half res (min {args.min_psnr} dB)")
     return 0 if ok else 1
 
 

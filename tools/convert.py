@@ -2,7 +2,7 @@
 """Convert a 3DGS .ply into SplatCalc's scene.bin (see docs/FORMAT.md).
 
 Usage: python3 tools/convert.py input.ply [-o assets/scene.bin]
-                                [--max-splats 8000] [--dirs 26]
+                                [--max-splats 8000]
 """
 import argparse
 import struct
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from splatlib import (HEADER_FMT, MAGIC, Q, SPLAT_DTYPE, VERSION, activate,
-                      cov_to6, covariance, fibonacci_dirs, read_ply, rgb565_encode)
+                      cov_to6, covariance, read_ply, rgb565_encode)
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MIN_OPACITY = 1.0 / 255.0
@@ -25,12 +25,9 @@ def main():
     ap.add_argument("input")
     ap.add_argument("-o", "--output", default="assets/scene.bin")
     ap.add_argument("--max-splats", type=int, default=8000)
-    ap.add_argument("--dirs", type=int, default=26)
     args = ap.parse_args()
     if not 1 <= args.max_splats <= 65535:
         sys.exit("error: --max-splats must be 1..65535 (indices are u16)")
-    if not 1 <= args.dirs <= 65535:
-        sys.exit("error: --dirs must be 1..65535")
 
     ply = read_ply(args.input)
     act = activate(ply)
@@ -77,23 +74,15 @@ def main():
     splats["rgb565"] = rgb565_encode(color)
     splats["opacity"] = np.clip(np.round(opacity * 255), 0, 255).astype(np.uint8)
 
-    # ---- sort orders, from the stored (dequantised) positions
-    dirs = fibonacci_dirs(args.dirs).astype(np.float32)
-    pos_dq = center + pos_q.astype(np.float64) / Q * half
-    depth = pos_dq @ dirs.astype(np.float64).T          # (n, dirs)
-    order = np.argsort(depth, axis=0, kind="stable").T.astype("<u2")  # front to back
-
-    header = struct.pack(HEADER_FMT, MAGIC, VERSION, n, args.dirs, 0,
-                         *bmin, *bmax, cov_scale)
-    blob = header + dirs.astype("<f4").tobytes() + splats.tobytes() + order.tobytes()
+    header = struct.pack(HEADER_FMT, MAGIC, VERSION, n, *bmin, *bmax, cov_scale)
+    blob = header + splats.tobytes()
 
     # ---- report
-    sizes = [("header", len(header)), ("directions", dirs.nbytes),
-             ("splats", splats.nbytes), ("sort tables", order.nbytes)]
+    sizes = [("header", len(header)), ("splats", splats.nbytes)]
     print(f"input        {args.input}: {n_in} splats")
     print(f"pruned       {n_low_op} low opacity, {n_degen} degenerate, "
           f"{n_nonfinite} non-finite, {len(np.nonzero(keep)[0]) - n} over --max-splats")
-    print(f"kept         {n} splats, {args.dirs} directions")
+    print(f"kept         {n} splats")
     print(f"bbox         min {np.round(bmin, 4).tolist()}  max {np.round(bmax, 4).tolist()}")
     print(f"cov_scale    {cov_scale:.4g}")
     for name, sz in sizes:
@@ -102,7 +91,7 @@ def main():
           f"limit {MAX_FILE_BYTES}")
     if len(blob) > MAX_FILE_BYTES:
         sys.exit(f"error: {len(blob)} bytes > {MAX_FILE_BYTES} (2.0 MB); "
-                 "lower --max-splats or --dirs")
+                 "lower --max-splats")
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_bytes(blob)
     print(f"wrote        {args.output}")

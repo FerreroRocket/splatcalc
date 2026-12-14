@@ -4,8 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Stage 4 device viewer: keys 1-6 render a pose, 0 runs the bench, EXE tries
- * the DWT cycle counter, Back exits. scene points at read-only scene.bin data. */
+/* Device viewer. Arrows orbit (yaw/pitch), + / - zoom, OK resets to the
+ * current pose, 1-6 jump to a pose, 0 runs the bench (with raster
+ * diagnostics), EXE toggles the fps readout, Back exits. While a navigation
+ * key is held, frames render at half resolution; on release, one full frame.
+ * scene points at read-only scene.bin data (any alignment). */
 void viewer_run(const uint8_t *scene, size_t size);
 
 #endif

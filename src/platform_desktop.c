@@ -5,8 +5,8 @@
  * Usage:
  *   splatcalc_desktop [out.ppm]
  *       stage 0 hello frame (default out/frame.ppm)
- *   splatcalc_desktop --scene scene.bin --cam YAW PITCH DIST FOV [--out out.ppm]
- *       render a splat scene and print one "stats" line
+ *   splatcalc_desktop --scene scene.bin --cam YAW PITCH DIST FOV [--scale 1|2] [--out out.ppm]
+ *       render a splat scene and print "stats" and "buffers" lines
  */
 #define _POSIX_C_SOURCE 199309L
 #include <stdio.h>
@@ -18,7 +18,8 @@
 #include "platform.h"
 #include "render.h"
 
-/* Stands in for flash: the scene is read here once and never modified. */
+/* Stands in for flash: the scene is read here once and never modified. It is
+ * stored at SCENE_OFFSET = 1, so it is misaligned, as NWA external data may be. */
 #define FLASH_STUB_BYTES (2 * 1024 * 1024)
 static uint8_t flash_stub[FLASH_STUB_BYTES] __attribute__((aligned(4)));
 
@@ -74,8 +75,6 @@ uint32_t platform_ticks(void) {
 }
 
 uint32_t platform_ticks_per_ms(void) { return 1000u; }
-const char *platform_timer_name(void) { return "monotonic us"; }
-bool platform_try_cycle_counter(void) { return false; }
 
 void platform_sleep_ms(uint32_t ms) {
   struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
@@ -94,10 +93,12 @@ bool platform_exit_requested(void) {
   return frames_done >= 1;
 }
 
+#define SCENE_OFFSET 1
+
 static size_t load_scene(const char *path) {
   FILE *f = fopen(path, "rb");
   if (!f) die("cannot open scene");
-  size_t n = fread(flash_stub, 1, sizeof(flash_stub), f);
+  size_t n = fread(flash_stub + SCENE_OFFSET, 1, sizeof(flash_stub) - SCENE_OFFSET, f);
   int extra = fgetc(f);
   fclose(f);
   if (extra != EOF) die("scene larger than the 2 MB flash stub");
@@ -107,36 +108,46 @@ static size_t load_scene(const char *path) {
 static int render_main(int argc, char *argv[]) {
   const char *scene_path = NULL;
   render_camera_t cam = {30.0f, 20.0f, 2.2f, 60.0f};
+  int scale = 1;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--scene") && i + 1 < argc) {
       scene_path = argv[++i];
     } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
       out_path = argv[++i];
+    } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
+      scale = atoi(argv[++i]);
     } else if (!strcmp(argv[i], "--cam") && i + 4 < argc) {
       cam.yaw_deg = strtof(argv[++i], NULL);
       cam.pitch_deg = strtof(argv[++i], NULL);
       cam.distance = strtof(argv[++i], NULL);
       cam.fov_y_deg = strtof(argv[++i], NULL);
     } else {
-      die("usage: splatcalc_desktop --scene FILE [--cam YAW PITCH DIST FOV] [--out FILE]");
+      die("usage: splatcalc_desktop --scene FILE [--cam YAW PITCH DIST FOV] [--scale 1|2] [--out FILE]");
     }
   }
   if (!scene_path) die("--scene is required");
+  if (scale != 1 && scale != 2) die("--scale must be 1 or 2");
   size_t n = load_scene(scene_path);
   size_t expected = 0;
-  render_scene_status_t status = render_set_scene(flash_stub, n, &expected);
+  /* Deliberately misaligned by one byte: reads must not depend on alignment. */
+  const uint8_t *data = flash_stub + SCENE_OFFSET;
+  render_scene_status_t status = render_set_scene(data, n, &expected);
   if (status != RENDER_SCENE_OK) {
     fprintf(stderr, "splatcalc_desktop: %s (size %zu, header expects %zu)\n",
             render_scene_status_text(status), n, expected);
     return 1;
   }
   render_stats_t st;
-  render_frame(&cam, &st);
-  printf("stats sort=%s dir=%d visible=%u dropped=%u moves=%u project_us=%u sort_us=%u"
-         " raster_us=%u push_us=%u\n",
-         render_sort_name(), st.dir == RENDER_NO_DIR ? -1 : (int)st.dir, (unsigned)st.visible,
-         (unsigned)st.dropped, (unsigned)st.sort_moves, (unsigned)st.us_project,
-         (unsigned)st.us_sort, (unsigned)st.us_raster, (unsigned)st.us_push);
+  render_frame(&cam, scale, &st);
+  render_buffers_t b;
+  render_buffers(&b);
+  printf("stats visible=%u dropped=%u project_us=%u sort_us=%u raster_us=%u push_us=%u"
+         " overlaps=%u px_bbox=%u px_saturated=%u contribs=%u px_terminated=%u bbox_area=%u\n",
+         (unsigned)st.visible, (unsigned)st.dropped, (unsigned)st.us_project,
+         (unsigned)st.us_sort, (unsigned)st.us_raster, (unsigned)st.us_push,
+         (unsigned)st.overlaps, (unsigned)st.px_bbox, (unsigned)st.px_saturated,
+         (unsigned)st.contribs, (unsigned)st.px_terminated, (unsigned)st.bbox_area);
+  printf("buffers table=%p index=%p tbuf=%p strip=%p\n", b.table, b.index, b.tbuf, b.strip);
   return 0;
 }
 

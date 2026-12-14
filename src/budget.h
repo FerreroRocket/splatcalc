@@ -19,34 +19,24 @@
 #define STRIP_H      40
 #define STRIP_COUNT  (SCREEN_H / STRIP_H)
 
-/* Renderer limits. The sort variant is chosen at build time with
- * SORT_RADIX=0 (insertion sort of the table in place, the default) or
- * SORT_RADIX=1 (LSD radix sort, 2 x 8 bits, over two u16 index arrays). */
-#ifndef SORT_RADIX
-#define SORT_RADIX 0
-#endif
+/* Renderer limits. The visible table is sorted with an LSD radix sort
+ * (2 x 8 bits) over two u16 index arrays, so each visible splat costs
+ * RENDER_ENTRY_BYTES + 2 * 2 = 20 bytes. RENDER_TABLE_MAX is as large as
+ * the budget allows (the hard maximum is 4326; 4320 is kept as a round number). */
 #define RENDER_ENTRY_BYTES 16
-#if SORT_RADIX
-#define RENDER_TABLE_MAX   4000 /* visible splats per frame; the rest are dropped */
-#else
-#define RENDER_TABLE_MAX   5000
-#endif
+#define RENDER_TABLE_MAX   4320 /* visible splats per frame; the rest are dropped */
 
 /* ---- Budget table (bytes) ------------------------------------------- */
 /* name                    size                                 owner                          */
 #define BUDGET_STRIP_BUF   (SCREEN_W * STRIP_H * 2)             /* strip.c: RGB565 strip, 25600 */
-#define BUDGET_SPLAT_TABLE (RENDER_TABLE_MAX * RENDER_ENTRY_BYTES) /* render.c: visible table, 80000 */
+#define BUDGET_SPLAT_TABLE (RENDER_TABLE_MAX * RENDER_ENTRY_BYTES) /* render.c: visible table, 69120 */
+#define BUDGET_SORT_INDEX  (2 * RENDER_TABLE_MAX * 2)           /* render.c: 2 x u16 index, 17280 */
 #define BUDGET_TRANSMIT    (SCREEN_W * STRIP_H)                 /* render.c: u8 T per strip px, 12800 */
-#if SORT_RADIX
-#define BUDGET_SORT_INDEX  (2 * RENDER_TABLE_MAX * 2)           /* render.c: 2 x u16 index, 16000 */
-#else
-#define BUDGET_SORT_INDEX  0                                    /* insertion sort works in place */
-#endif
 #define BUDGET_MISC        (2 * 1024)                           /* small statics, libc, app state */
 #define BUDGET_STACK       (16 * 1024)                          /* reserve for the call stack     */
 
-#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_SPLAT_TABLE + BUDGET_TRANSMIT + \
-                             BUDGET_SORT_INDEX + BUDGET_MISC)
+#define BUDGET_STATIC_TOTAL (BUDGET_STRIP_BUF + BUDGET_SPLAT_TABLE + BUDGET_SORT_INDEX + \
+                             BUDGET_TRANSMIT + BUDGET_MISC)
 #define BUDGET_TOTAL        (BUDGET_STATIC_TOTAL + BUDGET_STACK)
 
 #define BUDGET_LIMIT        (140 * 1024)
@@ -54,13 +44,8 @@
 #define BUDGET_STATIC_LIMIT (BUDGET_LIMIT - BUDGET_STACK)
 
 static_assert(BUDGET_TOTAL < BUDGET_LIMIT, "RAM budget exceeds 140 KB");
-#if SORT_RADIX
-static_assert(BUDGET_SPLAT_TABLE == 64000 && BUDGET_SORT_INDEX == 16000,
-              "radix variant: 64 KB table + 2 x 8 KB index arrays");
 static_assert(RENDER_TABLE_MAX <= 65535, "radix indices are u16");
-#else
-static_assert(BUDGET_SPLAT_TABLE == 80000, "insertion variant: 80 KB table");
-#endif
 static_assert(SCREEN_H % STRIP_H == 0, "strip height must divide screen height");
+static_assert(STRIP_H % 2 == 0 && SCREEN_W % 2 == 0, "half-res strips need even sizes");
 
 #endif

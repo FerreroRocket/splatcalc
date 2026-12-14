@@ -29,7 +29,9 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
    - `src/platform_desktop.c`: native PC build that writes PPM files (no SDL),
      used for golden-image tests.
 5. **Splat data is read-only in flash.** Access it through `const` pointers.
-   Never copy it to RAM.
+   Never copy it to RAM. It may be at any alignment, so read it only through
+   `memcpy` (`splt_read_header` and `splt_read_splat` in `src/scene_format.h`):
+   one header and one record at a time, never the whole scene.
 6. **Definition of done for each stage:** it builds clean with no warnings
    (`make` and `make desktop`), the budget asserts pass, the desktop output has
    been checked (`make test` against `tests/golden/`), and the work is committed.
@@ -43,21 +45,23 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
   reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
   `make_test_scene.py` and `make_golden.py`.
 - `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (converted, see `docs/FORMAT.md`).
-- `tests/golden/`: `hello.ppm` (desktop frame), `<pose>.png` reference renders of
-  `tests/cameras.json`, `compare.png` (quantised vs original).
+- `tests/golden/`: `hello.ppm` (desktop frame), `<pose>.png` and `<pose>_lo.png` (half res,
+  pixel-doubled) reference renders of `tests/cameras.json`, `compare.png` (quantised vs original).
 - `docs/PLAN.md`: milestones. `docs/FORMAT.md`: scene.bin layout.
 
 ## Commands
 
-- `make`: both device variants, giving `target/splatcalc_{insertion,radix}.nwa`. Fails if
-  linked `.data + .bss` plus the stack reserve exceed 140 KB, or if the scene would
-  not be 4-byte aligned as external data. `make nwa SORT=radix` builds one variant.
+- `make`: device build, giving `target/splatcalc.nwa`. Fails if linked `.data + .bss`
+  plus the stack reserve exceed 140 KB. Warns if the scene would not be 4-byte aligned
+  as external data (harmless: reads go through memcpy).
 - `make check`: link against the EADK symbols (scene as external data) through `nwlink nwa-bin`.
 - `make desktop`: native build, which runs and writes `out/frame.ppm`.
-- `make test`: for BOTH sort variants, the desktop build checks `hello.ppm` byte for byte, then
-  `tools/check_render.py` renders all poses in C and needs >= 38 dB against `tests/golden/`.
+- `make test`: the desktop build checks `hello.ppm` byte for byte, then `tools/check_render.py`
+  renders all poses in C at full and half resolution (from a deliberately misaligned
+  scene buffer) and needs >= 38 dB against `tests/golden/`. It also prints the raster
+  diagnostics.
 - `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
-- `make run SORT=...`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
-- `make headers`: compile headers not yet used by any .c file on both targets.
+- `make run`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
+- `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
   `.pydeps/` to PYTHONPATH when it exists).

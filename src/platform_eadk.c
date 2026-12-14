@@ -4,11 +4,7 @@
 #include "platform.h"
 #include "viewer.h"
 
-#if SORT_RADIX
-const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "Splat Radix";
-#else
-const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "Splat Insert";
-#endif
+const char eadk_app_name[] __attribute__((section(".rodata.eadk_app_name"))) = "SplatCalc";
 const uint32_t eadk_api_level __attribute__((section(".rodata.eadk_api_level"))) = 0;
 
 void platform_frame_begin(void) {}
@@ -24,52 +20,12 @@ uint32_t platform_millis(void) {
   return (uint32_t)eadk_timing_millis();
 }
 
-/* ---- profiling clock -------------------------------------------------------
- * Default: the 1 ms EADK timer. platform_try_cycle_counter() enables the
- * Cortex-M7 DWT cycle counter. If the app runs unprivileged, touching these
- * registers may fault, which is why it only runs when the user asks (EXE).
- * It counts as working only if CYCCNT advances, and its rate is calibrated
- * against the ms timer. */
-#define DEMCR      (*(volatile uint32_t *)0xE000EDFCu)
-#define DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)
-#define DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)
-#define DWT_LAR    (*(volatile uint32_t *)0xE0001FB0u)
-
-static bool use_dwt;
-static uint32_t dwt_per_ms;
-
 uint32_t platform_ticks(void) {
-  return use_dwt ? DWT_CYCCNT : (uint32_t)eadk_timing_millis();
+  return (uint32_t)eadk_timing_millis();
 }
 
 uint32_t platform_ticks_per_ms(void) {
-  return use_dwt ? dwt_per_ms : 1u;
-}
-
-const char *platform_timer_name(void) {
-  return use_dwt ? "DWT" : "ms";
-}
-
-bool platform_try_cycle_counter(void) {
-  if (use_dwt) return true;
-  DEMCR |= 1u << 24;        /* TRCENA */
-  DWT_LAR = 0xC5ACCE55u;    /* unlock (Cortex-M7) */
-  DWT_CYCCNT = 0;
-  DWT_CTRL |= 1u;           /* CYCCNTENA */
-
-  /* Calibrate over ~100 ms, starting on a ms edge. */
-  uint64_t m = eadk_timing_millis();
-  while (eadk_timing_millis() == m) {}
-  uint64_t m0 = eadk_timing_millis();
-  uint32_t c0 = DWT_CYCCNT;
-  while (eadk_timing_millis() < m0 + 100) {}
-  uint32_t c1 = DWT_CYCCNT;
-  uint64_t m1 = eadk_timing_millis();
-  if (c1 == 0 || c1 == c0 || m1 <= m0) return false;
-  dwt_per_ms = (uint32_t)((c1 - c0) / (uint32_t)(m1 - m0));
-  if (dwt_per_ms < 1000) return false;
-  use_dwt = true;
-  return true;
+  return 1u;
 }
 
 void platform_sleep_ms(uint32_t ms) {
@@ -85,8 +41,13 @@ uint32_t platform_keys(void) {
   for (int i = 0; i < 10; i++) {
     if (eadk_keyboard_key_down(s, digits[i])) k |= PKEY_0 << i;
   }
-  if (eadk_keyboard_key_down(s, eadk_key_back)) k |= PKEY_BACK;
-  if (eadk_keyboard_key_down(s, eadk_key_exe)) k |= PKEY_EXE;
+  static const struct { eadk_key_t key; uint32_t bit; } map[] = {
+    {eadk_key_back, PKEY_BACK}, {eadk_key_exe, PKEY_EXE}, {eadk_key_ok, PKEY_OK},
+    {eadk_key_left, PKEY_LEFT}, {eadk_key_right, PKEY_RIGHT}, {eadk_key_up, PKEY_UP},
+    {eadk_key_down, PKEY_DOWN}, {eadk_key_plus, PKEY_PLUS}, {eadk_key_minus, PKEY_MINUS}};
+  for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+    if (eadk_keyboard_key_down(s, map[i].key)) k |= map[i].bit;
+  }
   return k;
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render every pose in tests/cameras.json from scene.bin into
-tests/golden/<pose>.png, and build tests/golden/compare.png. Each row of the
+tests/golden/<pose>.png (full res) and <pose>_lo.png (half res, pixel-doubled), and build tests/golden/compare.png. Each row of the
 sheet shows the quantised device render, the original float render, and
 their absolute difference x4. Prints PSNR per pose.
 
@@ -39,23 +39,25 @@ def main():
     for c, title in enumerate(["QUANTISED (DEVICE)", "ORIGINAL (FLOAT)", "ABS DIFF X4"]):
         draw_text(sheet, GAP + c * (W + GAP) + 2, 3, title)
 
-    print(f"scene {args.scene}: {scene['count']} splats, {scene['num_dirs']} dirs, "
+    print(f"scene {args.scene}: {scene['count']} splats, "
           f"{Path(args.scene).stat().st_size} bytes")
-    print(f"{'pose':<10} {'dir':>4} {'PSNR dB':>8} {'visible':>8} {'dropped':>8} {'moves':>7}")
+    print(f"{'pose':<10} {'PSNR dB':>8} {'visible':>8} {'dropped':>8}  (PSNR: quantised vs original)")
     results = []
     for r, pose in enumerate(poses):
         st = {}
-        q, k = render_quantised(scene, pose, cams, st)
+        q = render_quantised(scene, pose, cams, st)
+        # Half-resolution reference (pixel-doubled) for the interactive path.
+        write_png(out / f"{pose['name']}_lo.png", render_quantised(scene, pose, cams, scale=2))
         ref = render_original(act, pose, cams, scene["bbox_min"], scene["bbox_max"])
         write_png(out / f"{pose['name']}.png", q)
         p = psnr(q, ref)
         results.append(p)
-        print(f"{pose['name']:<10} {k:>4} {p:>8.2f} {st['visible']:>8} {st['dropped']:>8} {st['moves']:>7}")
+        print(f"{pose['name']:<10} {p:>8.2f} {st['visible']:>8} {st['dropped']:>8}")
 
         diff = np.clip(np.abs(q.astype(int) - ref.astype(int)) * 4, 0, 255).astype(np.uint8)
         y = LABEL + r * (H + LABEL + GAP) + LABEL
         draw_text(sheet, GAP + 2, y - LABEL + 3,
-                  f"{pose['name']}  YAW {pose['yaw']} PITCH {pose['pitch']}  DIR {k}  PSNR {p:.1f} DB")
+                  f"{pose['name']}  YAW {pose['yaw']} PITCH {pose['pitch']}  PSNR {p:.1f} DB")
         for c, img in enumerate([q, ref, diff]):
             x = GAP + c * (W + GAP)
             sheet[y:y + H, x:x + W] = img

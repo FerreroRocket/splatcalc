@@ -20,7 +20,7 @@ output, and a commit. See `CLAUDE.md`.
 - Platform-agnostic C splat rasteriser running through the strip renderer.
 - The desktop build matches the numpy goldens within a stated tolerance.
 
-## 4. Static frame on device (built, awaiting device check)
+## 4. Static frame on device (done)
 - Converted scene embedded in flash. One correct frame on the calculator
   within the RAM budget.
 - The scene is installed as NWA external data and read in place. Keys 1-6 pick
@@ -33,8 +33,16 @@ output, and a commit. See `CLAUDE.md`.
 
   Both use 118,413 B of static RAM.
 
-## 5. Interactive orbit
-- Arrow keys orbit the camera and pick the nearest precomputed sort order.
+## 5. Interactive orbit (built, awaiting device check)
+- Radix sort only. Scene format v2 has no direction tables; the visible table
+  is 4320 entries.
+- Arrows control yaw and pitch, + / - zoom, and OK resets. Motion is scaled by
+  frame time.
+- Frames render at 160x120 while a key is held, and at full resolution on release.
+- Scene reads are alignment-proof (memcpy, `-mno-unaligned-access`). DWT is
+  removed (it faults for unprivileged apps).
+- The bench shows raster diagnostics: overlaps, bbox px, contributions,
+  terminated px, ns/px, bbox area, and buffer addresses.
 
 ## 6. 5–10 fps
 - Profile on device and optimise: fixed point where it helps, culling per

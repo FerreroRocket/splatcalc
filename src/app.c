@@ -82,7 +82,7 @@ void app_run(void) {
   do {
     uint32_t t0 = platform_millis();
     format_info(ctx.info, have_ms, last_ms);
-    strip_render_frame(draw_strip, &ctx);
+    strip_render_frame(draw_strip, &ctx, 1);
     last_ms = platform_millis() - t0;
     have_ms = true;
   } while (!platform_exit_requested());

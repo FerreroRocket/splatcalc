@@ -1,8 +1,9 @@
-/* Stage 4 viewer: static frames and on-device profiling. Platform-agnostic:
- * status text and screens go through platform_text()/platform_fill(), and only
- * after a frame is complete. */
+/* Stage 5 viewer: interactive orbit, bench and raster diagnostics.
+ * Platform-agnostic. Status text and screens go through platform_text() /
+ * platform_fill(), and only after a frame is complete (CLAUDE.md rule 3). */
 #include "viewer.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -10,7 +11,17 @@
 #include "platform.h"
 #include "render.h"
 
-#define BENCH_RUNS 10
+#define BENCH_RUNS   10
+#define YAW_RATE     90.0f  /* degrees per second */
+#define PITCH_RATE   60.0f
+#define ZOOM_RATE    0.8f   /* distance *= exp(-+ZOOM_RATE * seconds) */
+#define PITCH_LIMIT  85.0f
+#define DIST_MIN     0.3f
+#define DIST_MAX     8.0f
+#define DT_FIRST_MS  33u    /* step for the first frame of a key hold */
+#define DT_MAX_MS    200u
+#define NAV_KEYS (PKEY_LEFT | PKEY_RIGHT | PKEY_UP | PKEY_DOWN | PKEY_PLUS | PKEY_MINUS)
+
 #define WHITE  0xFFFF
 #define BLACK  0x0000
 #define YELLOW 0xFFE0
@@ -39,15 +50,39 @@ static void put_u(line_t *l, uint32_t v) {
   l->buf[l->len] = '\0';
 }
 
-/* Microseconds as milliseconds with one decimal, right-aligned in width w. */
-static void put_ms_w(line_t *l, uint32_t us, int w) {
-  uint32_t tenths = (us + 50) / 100;
+static void pad_to(line_t *l, int col) {
+  while (l->len < col) put_s(l, " ");
+}
+
+/* Right-aligns v in a field of width w. */
+static void put_u_w(line_t *l, uint32_t v, int w) {
+  line_t t = {.len = 0};
+  put_u(&t, v);
+  pad_to(l, l->len + w - t.len);
+  put_s(l, t.buf);
+}
+
+/* Value in tenths, as "12.3", right-aligned in width w. */
+static void put_tenths_w(line_t *l, uint32_t tenths, int w) {
   line_t t = {.len = 0};
   put_u(&t, tenths / 10);
   put_s(&t, ".");
   put_u(&t, tenths % 10);
-  for (int i = t.len; i < w; i++) put_s(l, " ");
+  pad_to(l, l->len + w - t.len);
   put_s(l, t.buf);
+}
+
+static void put_ms_w(line_t *l, uint32_t us, int w) {
+  put_tenths_w(l, (us + 50) / 100, w);
+}
+
+static void put_hex(line_t *l, uintptr_t v) {
+  static const char digits[] = "0123456789ABCDEF";
+  put_s(l, "0x");
+  for (int shift = 28; shift >= 0; shift -= 4) {
+    char c[2] = {digits[(v >> shift) & 0xFu], '\0'};
+    put_s(l, c);
+  }
 }
 
 static void line_reset(line_t *l) {
@@ -55,121 +90,122 @@ static void line_reset(line_t *l) {
   l->buf[0] = '\0';
 }
 
-/* ---- screens -------------------------------------------------------------- */
-
 static int text_row(int row) { return row * PLATFORM_TEXT_H; }
 
-static void put_timer(line_t *l) {
-  put_s(l, "timer ");
-  put_s(l, platform_timer_name());
-  if (platform_ticks_per_ms() > 1000) {
-    put_s(l, " ");
-    put_u(l, (platform_ticks_per_ms() + 500) / 1000);
-    put_s(l, " MHz");
-  }
+/* ---- camera state ------------------------------------------------------- */
+
+typedef struct {
+  float yaw, pitch, dist;
+} orbit_t;
+
+static orbit_t pose_orbit(int p) {
+  orbit_t o = {CAMERA_POSES[p].yaw_deg, CAMERA_POSES[p].pitch_deg, CAMERA_POSES[p].distance};
+  return o;
 }
 
-static void draw_footer(void) {
+static uint32_t draw_frame(const orbit_t *o, int scale, render_stats_t *st) {
+  render_camera_t cam = {o->yaw, o->pitch, o->dist, CAMERA_FOV_Y_DEG};
+  uint32_t t0 = platform_millis();
+  render_frame(&cam, scale, st);
+  return platform_millis() - t0;
+}
+
+/* fps / ms readout in the top-right corner. */
+static void draw_readout(uint32_t frame_ms, int scale) {
   line_t l = {.len = 0};
-  put_s(&l, "1-6 pose  0 bench  EXE try DWT  Back quit");
-  platform_text(0, SCREEN_H - 2 * PLATFORM_TEXT_H, l.buf, YELLOW, BLACK);
-  line_reset(&l);
-  put_s(&l, "sort ");
-  put_s(&l, render_sort_name());
-  put_s(&l, "  ");
-  put_timer(&l);
-  platform_text(0, SCREEN_H - PLATFORM_TEXT_H, l.buf, YELLOW, BLACK);
+  uint32_t ms = frame_ms ? frame_ms : 1;
+  put_tenths_w(&l, (10000u + ms / 2) / ms, 1);
+  put_s(&l, " fps ");
+  put_u(&l, frame_ms);
+  put_s(&l, scale == 2 ? " ms lo" : " ms");
+  platform_text(SCREEN_W - l.len * PLATFORM_TEXT_W, 0, l.buf, YELLOW, BLACK);
 }
 
-static void draw_overlay(int pose, const render_stats_t *st) {
-  line_t l = {.len = 0};
-  put_u(&l, (uint32_t)pose + 1);
-  put_s(&l, " ");
-  put_s(&l, CAMERA_POSES[pose].name);
-  if (st->dir != RENDER_NO_DIR) {
-    put_s(&l, "  dir ");
-    put_u(&l, st->dir);
-  }
-  platform_text(0, text_row(0), l.buf, WHITE, BLACK);
+/* ---- bench ---------------------------------------------------------------- */
 
-  line_reset(&l);
-  put_s(&l, "vis ");
-  put_u(&l, st->visible);
-  put_s(&l, " drop ");
-  put_u(&l, st->dropped);
-  put_s(&l, " moves ");
-  put_u(&l, st->sort_moves);
-  platform_text(0, text_row(1), l.buf, WHITE, BLACK);
-
-  line_reset(&l);
-  put_s(&l, "proj");
-  put_ms_w(&l, st->us_project, 6);
-  put_s(&l, " sort");
-  put_ms_w(&l, st->us_sort, 6);
-  put_s(&l, " rast");
-  put_ms_w(&l, st->us_raster, 7);
-  platform_text(0, text_row(2), l.buf, WHITE, BLACK);
-
-  line_reset(&l);
-  put_s(&l, "push");
-  put_ms_w(&l, st->us_push, 6);
-  put_s(&l, " total");
-  put_ms_w(&l, st->us_project + st->us_sort + st->us_raster + st->us_push, 7);
-  put_s(&l, " ms");
-  platform_text(0, text_row(3), l.buf, WHITE, BLACK);
-  draw_footer();
-}
-
-static void render_pose(int pose, render_stats_t *st) {
-  const camera_pose_t *p = &CAMERA_POSES[pose];
-  render_camera_t cam = {p->yaw_deg, p->pitch_deg, p->distance, CAMERA_FOV_Y_DEG};
-  render_frame(&cam, st);
-}
+typedef struct {
+  uint32_t us[5];     /* project, sort, raster, push, total */
+  render_stats_t last;
+} bench_row_t;
 
 static void run_bench(void) {
-  uint32_t sum[CAMERA_POSE_COUNT][5];
-  memset(sum, 0, sizeof(sum));
+  static bench_row_t rows[CAMERA_POSE_COUNT]; /* static: keeps the stack small */
+  memset(rows, 0, sizeof(rows));
   for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
+    orbit_t o = pose_orbit(p);
     for (int r = 0; r < BENCH_RUNS; r++) {
       render_stats_t st;
-      render_pose(p, &st);
-      sum[p][0] += st.us_project;
-      sum[p][1] += st.us_sort;
-      sum[p][2] += st.us_raster;
-      sum[p][3] += st.us_push;
-      sum[p][4] += st.us_project + st.us_sort + st.us_raster + st.us_push;
+      draw_frame(&o, 1, &st);
+      rows[p].us[0] += st.us_project;
+      rows[p].us[1] += st.us_sort;
+      rows[p].us[2] += st.us_raster;
+      rows[p].us[3] += st.us_push;
+      rows[p].us[4] += st.us_project + st.us_sort + st.us_raster + st.us_push;
+      rows[p].last = st; /* the diagnostics are the same for every run */
     }
   }
 
   platform_fill(BLACK);
   line_t l = {.len = 0};
-  put_s(&l, "bench: mean ms over ");
-  put_u(&l, BENCH_RUNS);
-  put_s(&l, " frames, sort ");
-  put_s(&l, render_sort_name());
+  put_s(&l, "pose       proj  sort  rast  push total");
   platform_text(0, text_row(0), l.buf, YELLOW, BLACK);
-  line_reset(&l);
-  put_s(&l, "pose        proj  sort  rast  push total");
-  platform_text(0, text_row(2), l.buf, WHITE, BLACK);
   uint32_t all = 0;
   for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
     line_reset(&l);
     put_s(&l, CAMERA_POSES[p].name);
-    for (int i = l.len; i < 10; i++) put_s(&l, " ");
-    for (int s = 0; s < 5; s++) put_ms_w(&l, sum[p][s] / BENCH_RUNS, 6);
-    platform_text(0, text_row(3 + p), l.buf, WHITE, BLACK);
-    all += sum[p][4];
+    pad_to(&l, 9);
+    for (int s = 0; s < 5; s++) put_ms_w(&l, rows[p].us[s] / BENCH_RUNS, 6);
+    platform_text(0, text_row(1 + p), l.buf, WHITE, BLACK);
+    all += rows[p].us[4];
   }
-  line_reset(&l);
-  put_s(&l, "mean frame ");
-  put_ms_w(&l, all / (BENCH_RUNS * CAMERA_POSE_COUNT), 1);
-  put_s(&l, " ms = ");
   uint32_t mean_us = all / (BENCH_RUNS * CAMERA_POSE_COUNT);
-  put_u(&l, mean_us ? (10000000u / mean_us + 5) / 10 : 0);
-  put_s(&l, " fps");
-  platform_text(0, text_row(4 + CAMERA_POSE_COUNT), l.buf, WHITE, BLACK);
-  draw_footer();
+  line_reset(&l);
+  put_s(&l, "mean");
+  put_ms_w(&l, mean_us, 6);
+  put_s(&l, " ms =");
+  put_tenths_w(&l, mean_us ? (10000000u + mean_us / 2) / mean_us : 0, 5);
+  put_s(&l, " fps, ms timer x");
+  put_u(&l, BENCH_RUNS);
+  platform_text(0, text_row(7), l.buf, WHITE, BLACK);
+
+  /* Raster diagnostics. bbox = pixels evaluated (inside bboxes, per strip),
+   * cont = contributions (alpha >= 1/255), term = % of pixels early-terminated,
+   * ns/px = raster time per pixel evaluated, area = mean bbox px per splat. */
+  line_reset(&l);
+  put_s(&l, "#  vis  ovlp bboxK contK term% ns/px area");
+  platform_text(0, text_row(8), l.buf, YELLOW, BLACK);
+  for (int p = 0; p < CAMERA_POSE_COUNT; p++) {
+    const render_stats_t *st = &rows[p].last;
+    uint32_t raster_ns = rows[p].us[2] / BENCH_RUNS * 1000u;
+    line_reset(&l);
+    put_u(&l, (uint32_t)p + 1);
+    put_u_w(&l, st->visible, 6);
+    put_u_w(&l, st->overlaps, 6);
+    put_u_w(&l, (st->px_bbox + 500) / 1000, 6);
+    put_u_w(&l, (st->contribs + 500) / 1000, 6);
+    put_u_w(&l, (st->px_terminated * 100u + SCREEN_W * SCREEN_H / 2) / (SCREEN_W * SCREEN_H), 5);
+    put_u_w(&l, st->px_bbox ? raster_ns / st->px_bbox : 0, 6);
+    put_u_w(&l, st->visible ? st->bbox_area / st->visible : 0, 5);
+    platform_text(0, text_row(9 + p), l.buf, WHITE, BLACK);
+  }
+
+  render_buffers_t b;
+  render_buffers(&b);
+  line_reset(&l);
+  put_s(&l, "table ");
+  put_hex(&l, (uintptr_t)b.table);
+  put_s(&l, " index ");
+  put_hex(&l, (uintptr_t)b.index);
+  platform_text(0, text_row(15), l.buf, WHITE, BLACK);
+  line_reset(&l);
+  put_s(&l, "tbuf  ");
+  put_hex(&l, (uintptr_t)b.tbuf);
+  put_s(&l, " strip ");
+  put_hex(&l, (uintptr_t)b.strip);
+  platform_text(0, text_row(16), l.buf, WHITE, BLACK);
 }
+
+/* ---- error screen ------------------------------------------------------- */
 
 static void error_screen(render_scene_status_t status, size_t size, size_t expected) {
   platform_fill(BLACK);
@@ -193,17 +229,7 @@ static void error_screen(render_scene_status_t status, size_t size, size_t expec
   while (!(platform_keys() & PKEY_BACK)) platform_sleep_ms(20);
 }
 
-/* Waits until a key is newly pressed and returns its PKEY_ bit. */
-static uint32_t wait_key(void) {
-  uint32_t prev = platform_keys();
-  for (;;) {
-    platform_sleep_ms(10);
-    uint32_t now = platform_keys();
-    uint32_t down = now & ~prev;
-    prev = now;
-    if (down) return down & (~down + 1); /* lowest newly pressed key */
-  }
-}
+/* ---- main loop ------------------------------------------------------------ */
 
 void viewer_run(const uint8_t *scene, size_t size) {
   size_t expected = 0;
@@ -214,29 +240,76 @@ void viewer_run(const uint8_t *scene, size_t size) {
   }
 
   int pose = 0;
-  render_stats_t st;
-  render_pose(pose, &st);
-  draw_overlay(pose, &st);
+  orbit_t cam = pose_orbit(pose);
+  bool readout = true, moving = false, full_pending = true;
+  uint32_t frame_ms = 0, last_step = 0;
+  uint32_t prev = platform_keys(); /* ignore keys held at launch */
+  bool hint = true;
+
   for (;;) {
-    uint32_t k = wait_key();
-    if (k & PKEY_BACK) return;
-    if (k & PKEY_EXE) {
-      bool ok = platform_try_cycle_counter();
-      render_pose(pose, &st);
-      draw_overlay(pose, &st);
-      platform_text(0, text_row(5), ok ? "DWT cycle counter enabled"
-                                       : "DWT unavailable: using ms timer",
-                    ok ? YELLOW : RED, BLACK);
-    } else if (k == PKEY_0) {
-      run_bench();
-    } else {
-      for (int p = 0; p < CAMERA_POSE_COUNT && p < 9; p++) {
-        if (k == (PKEY_0 << (p + 1))) {
-          pose = p;
-          render_pose(pose, &st);
-          draw_overlay(pose, &st);
-        }
+    uint32_t keys = platform_keys();
+    uint32_t down = keys & ~prev;
+    prev = keys;
+
+    if (down & PKEY_BACK) return;
+    if (down & PKEY_EXE) {
+      readout = !readout;
+      full_pending = true;
+    }
+    if (down & PKEY_OK) {
+      cam = pose_orbit(pose);
+      full_pending = true;
+    }
+    for (int p = 0; p < CAMERA_POSE_COUNT && p < 9; p++) {
+      if (down & (PKEY_0 << (p + 1))) {
+        pose = p;
+        cam = pose_orbit(pose);
+        full_pending = true;
       }
     }
+    if (down & PKEY_0) {
+      run_bench();
+      moving = false;
+      full_pending = false; /* keep the bench table on screen until the camera changes */
+      continue;
+    }
+
+    if (keys & NAV_KEYS) {
+      /* Motion is scaled by the time since the last step, so speed does not
+       * depend on the frame rate. */
+      uint32_t now = platform_millis();
+      uint32_t dt = moving ? now - last_step : DT_FIRST_MS;
+      if (dt > DT_MAX_MS) dt = DT_MAX_MS;
+      last_step = now;
+      float s = (float)dt * 0.001f;
+      if (keys & PKEY_LEFT) cam.yaw -= YAW_RATE * s;
+      if (keys & PKEY_RIGHT) cam.yaw += YAW_RATE * s;
+      if (keys & PKEY_UP) cam.pitch += PITCH_RATE * s;
+      if (keys & PKEY_DOWN) cam.pitch -= PITCH_RATE * s;
+      if (keys & PKEY_PLUS) cam.dist *= expf(-ZOOM_RATE * s);
+      if (keys & PKEY_MINUS) cam.dist *= expf(ZOOM_RATE * s);
+      if (cam.yaw > 360.0f) cam.yaw -= 360.0f;
+      if (cam.yaw < 0.0f) cam.yaw += 360.0f;
+      cam.pitch = fminf(PITCH_LIMIT, fmaxf(-PITCH_LIMIT, cam.pitch));
+      cam.dist = fminf(DIST_MAX, fmaxf(DIST_MIN, cam.dist));
+
+      frame_ms = draw_frame(&cam, 2, NULL);
+      if (readout) draw_readout(frame_ms, 2);
+      moving = true;
+      hint = false;
+      continue;
+    }
+
+    if (moving || full_pending) {
+      moving = full_pending = false;
+      frame_ms = draw_frame(&cam, 1, NULL);
+      if (readout) draw_readout(frame_ms, 1);
+      if (hint) {
+        platform_text(0, SCREEN_H - PLATFORM_TEXT_H,
+                      "arrows/+-:move OK:reset 1-6 0:bench EXE:fps", YELLOW, BLACK);
+      }
+      continue;
+    }
+    platform_sleep_ms(10);
   }
 }
