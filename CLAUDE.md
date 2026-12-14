@@ -36,6 +36,19 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
    (`make` and `make desktop`), the budget asserts pass, the desktop output has
    been checked (`make test` against `tests/golden/`), and the work is committed.
 
+## Hardware facts (measured)
+
+Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numbers.
+
+- The app runs unprivileged: no DWT or SCB access, and code cannot execute from RAM.
+- App SRAM (0x24xxxxxx) behaves uncached: ~26-28 ns per read-modify-write, whatever the
+  buffer size. Minimise loads and stores per pixel.
+- Flash (0x90xxxxxx) is cached for small hot data: a small LUT costs ~13 ns, cold
+  streaming ~58 ns. Put small read-only tables in flash, not RAM.
+- ALU: ~1 instruction per cycle at 550 MHz. UDIV: ~37 ns.
+- Display push: ~5.5 ms per frame. Projection: ~6 ms for 3k splats. Radix sort: < 1 ms.
+- Current inner loop (packed-a): 1 load + 1 store, ~47 instructions and ~139 ns per pixel.
+
 ## Layout
 
 - `src/`: C sources: core, strip renderer, font, platform backends, budget, `viewer.c`
@@ -43,8 +56,8 @@ Hard limits: about 149 KB RAM for the app and about 2.5 MB flash for app plus da
   exactly), `raster.c` (the raster variants, which can be switched at
   runtime; `raster_base` is the reference, and the others must pass `make test`),
   `microbench.c`, and `exp_lut.h` (generated: EXP_LUT, EXP_CUT, RECIP).
-  Device RAM behaves uncached (~28 ns per access): the packed inner loops are held to one
-  load and one store per pixel, with no tables (check with arm-none-eabi-objdump).
+  The packed inner loops are held to one load and one store per pixel (see Hardware facts;
+  check with arm-none-eabi-objdump).
 - `tools/`: Python tooling. `splatlib.py` holds the shared code, and its `render()` is the
   reference algorithm the C renderer must match. Also `convert.py`, `preview.py`,
   `make_test_scene.py` and `make_golden.py`.
