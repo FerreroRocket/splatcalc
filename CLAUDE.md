@@ -64,8 +64,9 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
   must match (the goldens come from them). `convert.py` is the converter pipeline (also
   imported by `preview.py`, `make_golden.py` and `test_convert.py`). Also
   `make_test_scene.py` and `make_capture_scene.py` (synthetic capture-like .ply).
-- `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (converted with the Makefile's
-  `SCENE_ARGS`, see `docs/FORMAT.md`).
+- `assets/`: icon, `test_scene.ply` (synthetic), `scene.bin` (the test scene, converted with
+  the Makefile's `SCENE_ARGS`, see `docs/FORMAT.md`), `plant.bin` (the device scene, from
+  `Plant.ply` with `PLANT_ARGS`). Real `.ply` captures are git-ignored: never commit them.
 - `tests/golden/`: `hello.ppm` (desktop frame), `<pose>.png` and `<pose>_lo.png` (half res,
   pixel-doubled) reference renders of `tests/cameras.json`, `compare.png` (quantised vs original).
 - `docs/PLAN.md`: milestones. `docs/FORMAT.md`: scene.bin layout.
@@ -82,10 +83,13 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
   scene buffer) and needs >= 38 dB against `tests/golden/`. It reports the `base` reference
   (not gated), checks the C camera fit against splatlib, and prints the raster diagnostics.
   Then `tools/test_convert.py` converts a synthetic capture and checks the filters, the frame
-  and the C render at the fitted camera.
+  and the C render at the fitted camera, and `tools/test_ply_inputs.py` checks PLY variants
+  and damage (endianness, ASCII, CRLF, extra fields, SH degree, NaN/inf, outliers, errors).
 - `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
 - Code in RAM is not possible: executing from RAM faults on the device (stage 6).
-- `make run`: install on a USB-connected calculator, with `assets/scene.bin` as external data.
+- `make run`: install on a USB-connected calculator, with `DEVICE_SCENE` (`assets/plant.bin`)
+  as external data. `make` and `make check` link with the same.
+- `make plant`: `assets/Plant.ply` -> `assets/plant.bin` (about 25 s; the .ply is not in git).
 - `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
   `.pydeps/` to PYTHONPATH when it exists). Run them in that order: `make goldens` re-converts

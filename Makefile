@@ -4,10 +4,11 @@
 #   make check     link against EADK with the scene as external data (nwa-bin)
 #   make desktop   native build -> out/frame.ppm
 #   make test      hello frame + C renderer vs goldens (full and half resolution)
-#   make run       install on a connected calculator (with assets/scene.bin)
+#   make run       install on a connected calculator (with $(DEVICE_SCENE), assets/plant.bin)
 #   make scene     generate the test .ply and convert it to assets/scene.bin
 #   make goldens   render tests/cameras.json poses into tests/golden/*.png (numpy)
 #   make capture   synthetic capture -> convert -> out/capture_preview.png
+#   make plant     assets/Plant.ply (not in git) -> assets/plant.bin
 
 Q ?= @
 NWLINK     = npx --yes -- nwlink@0.0.19
@@ -29,6 +30,12 @@ NWA        = $(DEV_DIR)/$(APP).nwa
 TARGET_NWA = target/$(APP).nwa
 DESK_BIN   = $(DESK_DIR)/$(APP)_desktop
 SCENE_BIN  = assets/scene.bin
+# The scene the device app is linked and installed with (external data).
+# The tests keep using SCENE_BIN, the synthetic test scene.
+DEVICE_SCENE ?= assets/plant.bin
+PLANT_PLY  = assets/Plant.ply
+# Chosen from the stage 8 follow-up sweep (docs/PLAN.md).
+PLANT_ARGS ?= --up -y --importance area --max-splats 4900 --scale-boost 1.2
 SCENE_PLY  = assets/test_scene.ply
 # Converter options for the test scene (the goldens are made with the same).
 # It is synthetic, with no floaters: the isolation filter would only take
@@ -81,9 +88,9 @@ $(NWA): $(DEV_OBJ) $(DEV_DIR)/icon.o
 # Link once with the scene as external data (as the installer does) and
 # report where it lands. The renderer reads it with memcpy, so any alignment
 # works; misalignment only costs a little speed, hence a warning.
-$(DEV_DIR)/$(APP).elf: $(NWA) $(SCENE_BIN)
-	@echo "ELF     $@ (external data $(SCENE_BIN))"
-	$(Q)$(NWLINK) nwa-elf -d $(SCENE_BIN) $< $@
+$(DEV_DIR)/$(APP).elf: $(NWA) $(DEVICE_SCENE)
+	@echo "ELF     $@ (external data $(DEVICE_SCENE))"
+	$(Q)$(NWLINK) nwa-elf -d $(DEVICE_SCENE) $< $@
 	$(Q)addr=$$($(NM) $@ | awk '$$3 == "_eadk_external_data_start" { print $$1 }'); \
 	if [ -z "$$addr" ]; then echo "error: no _eadk_external_data_start in $@"; exit 1; fi; \
 	echo "DATA    external data at 0x$$addr"; \
@@ -112,14 +119,14 @@ $(CAMERAS_H): $(CAMERAS) tools/gen_cameras.py
 .PHONY: check
 check: $(DEV_DIR)/$(APP).bin
 
-$(DEV_DIR)/$(APP).bin: $(NWA) $(SCENE_BIN)
-	@echo "BIN     $@"
-	$(Q)$(NWLINK) nwa-bin -d $(SCENE_BIN) $< $@
+$(DEV_DIR)/$(APP).bin: $(NWA) $(DEVICE_SCENE)
+	@echo "BIN     $@ (external data $(DEVICE_SCENE))"
+	$(Q)$(NWLINK) nwa-bin -d $(DEVICE_SCENE) $< $@
 
 .PHONY: run
 run: $(TARGET_NWA)
-	@echo "INSTALL $< with $(SCENE_BIN)"
-	$(Q)$(NWLINK) install-nwa -d $(SCENE_BIN) $<
+	@echo "INSTALL $< with $(DEVICE_SCENE)"
+	$(Q)$(NWLINK) install-nwa -d $(DEVICE_SCENE) $<
 
 -include $(DEV_OBJ:.o=.d)
 
@@ -142,6 +149,7 @@ test: headers desktop
 	$(Q)cmp $(FRAME) $(GOLDEN) && echo "PASS    $(FRAME) matches $(GOLDEN)"
 	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN) --out out
 	$(Q)$(PYTHON) tools/test_convert.py --bin $(DESK_BIN) --out out/convert_test
+	$(Q)$(PYTHON) tools/test_ply_inputs.py --out out/ply_inputs
 
 # Overwrite the golden image with the current desktop output. Look at it first.
 .PHONY: golden
@@ -169,6 +177,11 @@ capture:
 	$(Q)$(PYTHON) tools/make_capture_scene.py out/capture.ply
 	$(Q)$(PYTHON) tools/preview.py out/capture.ply --auto-crop --up -y \
 	  --scene-out out/capture.bin --sheet out/capture_preview.png
+
+# The real scene: assets/Plant.ply (not in git) -> assets/plant.bin (in git).
+.PHONY: plant
+plant:
+	$(Q)$(PYTHON) tools/convert.py $(PLANT_PLY) $(PLANT_ARGS) -o assets/plant.bin
 
 .PHONY: goldens
 goldens:

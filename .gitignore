@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 .pydeps/
 target/
+# Real captures are large and stay out of git; only the converted .bin is committed.
+assets/*.ply
+!assets/test_scene.ply

@@ -6,8 +6,9 @@ Pipeline (see docs/FORMAT.md), printing the splat count before and after each st
   2. crop       --crop box or sphere, or --auto-crop, in INPUT coordinates
   3. floaters   --min-opacity, --max-scale (fraction of the crop diagonal),
                 --min-neighbours (isolated splats, voxel-grid neighbour count)
-  4. budget     keep --max-splats by importance = opacity x projected area,
-                best first in every voxel cell (--select cells) or globally
+  4. budget     keep --max-splats by importance = opacity x projected area
+                (--importance area) or volume, best first in every voxel cell
+                (--select cells) or globally
   5. boost      --scale-boost enlarges the survivors to fill pruning holes
   6. frame      recentre on the crop, rotate --up to +y, scale to --size
   7. quantise   scene.bin v2
@@ -73,6 +74,9 @@ def add_args(ap):
     ap.add_argument("--neighbour-cell", type=float, default=0.01, metavar="FRAC",
                     help="neighbour search: 3x3x3 voxels of FRAC x the crop diagonal "
                          "(at least 2 median splat sigmas)")
+    ap.add_argument("--importance", choices=["area", "volume"], default="area",
+                    help="budget score: opacity x sigma1 sigma2 (the two largest axes, keeps "
+                         "thin leaves and petals) or opacity x sigma1 sigma2 sigma3 (volume)")
     ap.add_argument("--select", choices=["cells", "global"], default="cells",
                     help="budget: 'global' keeps the top --max-splats by importance; 'cells' "
                          "(default) takes them round-robin over voxel cells, so small-splat "
@@ -112,14 +116,21 @@ def check_args(args):
 
 def load(path, log=print):
     """Read only the fields the converter needs and activate them."""
-    ply = read_ply(path, fields=NEEDED)
+    try:
+        ply = read_ply(path, fields=NEEDED)
+    except (OSError, ValueError) as e:
+        sys.exit(f"error: {e}")
     names = ply.pop("_names")
     missing = [f for f in NEEDED if f not in names]
     if missing:
         sys.exit(f"error: {path} is not a 3DGS splat file: missing {', '.join(missing)}")
     n_rest = sum(1 for f in names if f.startswith("f_rest_"))
     degree = SH_DEGREE.get(n_rest)
+    # Judge finiteness on the raw fields: activation hides some damage
+    # (sigmoid(+inf) = 1 is a "valid" opacity).
+    raw_finite = np.all([np.isfinite(ply[f]) for f in NEEDED], axis=0)
     act = activate(ply)
+    act["raw_finite"] = raw_finite
     sh = f"SH degree {degree}" if degree is not None else f"{n_rest} f_rest fields (non-standard)"
     log(f"{'input':<14} {len(act['opacity']):>9} splats  {path} ({sh}; DC colour only)")
     act["sh_degree"] = degree
@@ -153,8 +164,16 @@ def crop_region(args, pos, opacity):
         inside = np.all((pos >= lo) & (pos <= hi), axis=1)
         return (inside, (lo + hi) / 2, float(np.linalg.norm(hi - lo)),
                 f"auto {args.auto_crop:g}%: box {np.round(lo, 3).tolist()} {np.round(hi, 3).tolist()}")
-    lo, hi = pos.min(axis=0), pos.max(axis=0)
-    return np.ones(len(pos), bool), (lo + hi) / 2, float(np.linalg.norm(hi - lo)), "none (all)"
+    # No crop given: the 0.1-99.9 percentile box, grown by half its size per
+    # side. A hand-cropped scene keeps everything; a few stray splats far
+    # away (which would otherwise set the frame, the floater thresholds and
+    # the quantisation range) are dropped.
+    lo, hi = np.percentile(pos, 0.1, axis=0), np.percentile(pos, 99.9, axis=0)
+    pad = 0.5 * np.maximum(hi - lo, 1e-9)
+    lo, hi = lo - pad, hi + pad
+    inside = np.all((pos >= lo) & (pos <= hi), axis=1)
+    lo, hi = pos[inside].min(axis=0), pos[inside].max(axis=0)
+    return inside, (lo + hi) / 2, float(np.linalg.norm(hi - lo)), "bounds (no --crop): far outliers only"
 
 
 def neighbour_counts(points, support, cell):
@@ -201,15 +220,16 @@ def cell_round_robin(pos, importance, cell):
     return np.lexsort((-importance, rank))
 
 
-def build(args, log=print):
+def build(args, log=print, act=None):
     """Runs the pipeline. Returns a dict with
       blob      the scene.bin bytes
       kept      indices (into the input .ply) of the splats written, file order
       cropped   indices of every sane splat inside the crop (the "full original")
       frame     frame(pos, cov) maps input positions / covariances to the output frame
-      act       the activated input"""
+      act       the activated input (pass it back in to skip reloading the .ply)"""
     check_args(args)
-    act = load(args.input, log)
+    if act is None:
+        act = load(args.input, log)
     n_in = len(act["opacity"])
 
     def step(name, before, after, extra=""):
@@ -217,7 +237,7 @@ def build(args, log=print):
             + (f"  {extra}" if extra else ""))
 
     # 1. sanity
-    finite = np.ones(n_in, bool)
+    finite = act["raw_finite"].copy()
     for k in ("pos", "color", "scale", "quat"):
         finite &= np.all(np.isfinite(act[k].reshape(n_in, -1)), axis=1)
     finite &= np.isfinite(act["opacity"])
@@ -266,16 +286,20 @@ def build(args, log=print):
         sys.exit("error: every splat was filtered out; relax the floater filters")
 
     # 4. budget: importance = opacity x projected area (the two largest axes)
+    #    or opacity x volume
     before = len(idx)
     s = np.sort(act["scale"][idx], axis=1)
     importance = act["opacity"][idx] * s[:, 2] * s[:, 1]
+    if args.importance == "volume":
+        importance = importance * s[:, 0]
+    score = "opacity x " + args.importance
     if args.select == "global":
         order = np.argsort(-importance, kind="stable")
-        desc = f"top {args.max_splats} by opacity x area"
+        desc = f"top {args.max_splats} by {score}"
     else:
         cell = diag / args.select_cells
         order = cell_round_robin(act["pos"][idx], importance, cell)
-        desc = (f"top {args.max_splats} by opacity x area, round-robin over "
+        desc = (f"top {args.max_splats} by {score}, round-robin over "
                 f"{len(np.unique(voxel_keys(act['pos'][idx], cell)))} cells of {cell:.4g}")
     idx = idx[order[:args.max_splats]]
     idx.sort()  # keep the file order stable

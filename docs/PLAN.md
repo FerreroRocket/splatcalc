@@ -101,3 +101,32 @@ output, and a commit. See `CLAUDE.md`.
   C render at the fitted camera is checked against splatlib.
 - Next: a real capture, then the device bench on it.
 
+## 8b. First real scene: Plant.ply (built, awaiting the device bench)
+- `assets/Plant.ply` (LichtFeld export, hand-cropped in SuperSplat): 1,053,563 splats, SH
+  degree 3, already normalised quaternions, opacity pre-pruned at ~0.04, no NaNs, no huge
+  splats. Up axis is -y (with +y the plant hangs upside down).
+- Counts: sanity 1,051,613 (-1,950 collapsed, sigma < 1e-7), bounds 1,051,613, opacity
+  1,042,319, scale 1,042,319, isolated 1,042,289, budget 4,900.
+- `--importance area|volume` (area = the existing score, opacity x sigma1 sigma2; volume
+  adds sigma3, as before stage 8). Sweep with `preview.py --vary`, mean PSNR vs the full
+  original over 4 poses:
+
+  | importance | max-splats | boost 1.0 | boost 1.2 |
+  |---|---|---|---|
+  | area | 2000 | 22.35 | 22.58 |
+  | area | 3500 | 22.92 | 23.18 |
+  | area | 4900 | 23.29 | **23.57** |
+  | volume | 2000 | 22.00 | 22.17 |
+  | volume | 3500 | 22.55 | 22.74 |
+  | volume | 4900 | 22.87 | 23.08 |
+
+  Area wins at every point and looks better too (solid leaves, a denser pot). Device scene:
+  area, 4900, x1.2 (`assets/plant.bin`, `make plant`). All 12 renders are dim and
+  see-through next to the original: 0.5% of the splats, median sigma 0.004, leave gaps.
+- The real file broke nothing, but a probe of PLY variants did. Fixed: big-endian, ASCII
+  and CRLF headers (tracebacks before); far outlier positions with no --crop (they set the
+  frame and collapsed the quantisation; now a padded percentile box drops them); +inf
+  opacity logits passed as opacity 1 (finiteness is now judged on raw fields); load errors
+  are clean `error:` messages. Covered by `tools/test_ply_inputs.py` in make test.
+- Next: the device bench on plant.bin; then fill the gaps (larger boosts, opacity
+  compensation, or merging neighbours instead of dropping them).

@@ -30,20 +30,26 @@ GS_FIELDS = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
              "rot_0", "rot_1", "rot_2", "rot_3"]
 
 
+_PLY_FORMATS = {"binary_little_endian": "<", "binary_big_endian": ">", "ascii": None}
+
+
 def read_ply(path, fields=None):
-    """Read the vertex element of a binary little-endian PLY into a dict of
-    float64 arrays. The vertex element must come first, as it does in 3DGS output.
+    """Read the vertex element of a PLY into a dict of float64 arrays.
+    Binary (either endianness) or ASCII; LF or CRLF header. The vertex element
+    must come first, as it does in 3DGS output; later elements are ignored.
     fields: names to convert (default all); the others are listed in the
     returned dict's "_names" entry but not loaded."""
     data = Path(path).read_bytes()
-    end = data.find(b"end_header\n")
-    if not data.startswith(b"ply\n") or end < 0:
+    m = re.search(rb"end_header\r?\n", data[:65536])
+    if not data.startswith(b"ply") or not m:
         raise ValueError(f"{path}: not a PLY file")
-    header = data[:end].decode("ascii").splitlines()
-    if "format binary_little_endian 1.0" not in header:
-        raise ValueError(f"{path}: only binary_little_endian PLY is supported")
+    header = data[:m.start()].decode("ascii", "replace").splitlines()
+    fmt = next((l.split()[1] for l in header if l.startswith("format ")), None)
+    if fmt not in _PLY_FORMATS:
+        raise ValueError(f"{path}: unsupported PLY format {fmt!r}")
+    endian = _PLY_FORMATS[fmt] or "<"
     wanted = None if fields is None else set(fields)
-    count, fields, in_vertex = None, [], False
+    count, props, in_vertex = None, [], False
     for line in header:
         parts = line.split()
         if parts[:1] == ["element"]:
@@ -57,12 +63,27 @@ def read_ply(path, fields=None):
         elif parts[:1] == ["property"] and in_vertex:
             if parts[1] == "list":
                 raise ValueError(f"{path}: list properties in vertex not supported")
-            fields.append((parts[2], "<" + _PLY_TYPES[parts[1]]))
-    arr = np.frombuffer(data, dtype=np.dtype(fields), count=count,
-                        offset=end + len(b"end_header\n"))
-    out = {name: arr[name].astype(np.float64) for name, _ in fields
+            if parts[1] not in _PLY_TYPES:
+                raise ValueError(f"{path}: unknown property type {parts[1]!r}")
+            props.append((parts[2], endian + _PLY_TYPES[parts[1]]))
+    if count is None:
+        raise ValueError(f"{path}: no vertex element")
+    if fmt == "ascii":
+        nf = len(props)
+        tokens = data[m.end():].split(None, count * nf)[:count * nf]
+        if len(tokens) < count * nf:
+            raise ValueError(f"{path}: truncated ASCII vertex data")
+        table = np.array(tokens, dtype=np.float64).reshape(count, nf)
+        cols = {name: table[:, k] for k, (name, _) in enumerate(props)}
+    else:
+        dt = np.dtype(props)
+        if len(data) - m.end() < count * dt.itemsize:
+            raise ValueError(f"{path}: truncated: {count} vertices need {count * dt.itemsize} bytes")
+        arr = np.frombuffer(data, dtype=dt, count=count, offset=m.end())
+        cols = {name: arr[name] for name, _ in props}
+    out = {name: np.asarray(v, dtype=np.float64) for name, v in cols.items()
            if wanted is None or name in wanted}
-    out["_names"] = [name for name, _ in fields]
+    out["_names"] = [name for name, _ in props]
     return out
 
 

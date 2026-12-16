@@ -44,14 +44,17 @@ in file order.
 
 1. Activation: `opacity = sigmoid(o)`, `scale = exp(s)`, normalised quaternion
    `(rot_0..3) = (w, x, y, z)`, `colour = clamp(0.5 + 0.28209479·f_dc, 0, 1)`.
-2. Sanity: drops non-finite fields, largest scale below 1e-7 or above 1e4,
-   and zero quaternions.
+2. Sanity: drops rows with any non-finite raw field (before activation,
+   which hides damage: sigmoid(+inf) = 1), largest scale below 1e-7 or above
+   1e4, and zero quaternions.
 3. Crop, in input coordinates: a box, a sphere, or `--auto-crop`'s
-   opacity-weighted percentile box. Its centre and diagonal set the frame and
+   opacity-weighted percentile box. With none, the 0.1-99.9 percentile box
+   grown by half its size per side (drops only far outliers). Its centre and diagonal set the frame and
    the floater thresholds.
 4. Floaters: opacity, largest sigma versus the crop diagonal, and isolation
    (neighbours among the opaque splats in a 3x3x3 voxel block).
-5. Budget: importance = opacity · σ₁σ₂ (the two largest axes). Selected
+5. Budget: importance = opacity · σ₁σ₂ (the two largest axes, `--importance
+   area`) or opacity · σ₁σ₂σ₃ (`volume`). Selected
    best-first round-robin over voxel cells (default) or as a global top-K.
    File order is kept.
 6. Scale boost, then the frame: `p' = k·R·(p − crop centre)` and

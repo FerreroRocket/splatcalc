@@ -59,8 +59,9 @@ python3 tools/convert.py point_cloud.ply --auto-crop --up -y --scale-boost 1.15 
 |---|---|
 | crop (input coordinates) | `--crop X0 Y0 Z0 X1 Y1 Z1` (box), `--crop CX CY CZ R` (sphere), or `--auto-crop [PCT]`: the box holding the central PCT% (default 80) of the opacity-weighted positions per axis, grown by `--crop-pad` (0.15) per side |
 | floaters | `--min-opacity` (0.05); `--max-scale` (0.05: drop splats whose largest sigma exceeds 5% of the crop diagonal); `--min-neighbours` (3, 0 = off): neighbours among the opaque splats in a 3x3x3 block of voxels of `--neighbour-cell` x the crop diagonal (0.01, at least 2 median sigmas) |
-| budget | `--max-splats` (4500, under the 4,960 visible limit) by importance = opacity x area of the two largest axes. `--select cells` (default) takes them best-first round-robin over voxel cells (diagonal / `--select-cells`, 32); `--select global` is a plain top-K |
+| budget | `--max-splats` (4500, under the 4,960 visible limit) by importance: `--importance area` (default: opacity x σ₁σ₂, the two largest axes, which keeps thin leaves) or `volume` (opacity x σ₁σ₂σ₃). `--select cells` (default) takes them best-first round-robin over voxel cells (diagonal / `--select-cells`, 32); `--select global` is a plain top-K |
 | fill | `--scale-boost` (1.0; 1.0-1.3 enlarges the survivors to fill pruning holes) |
+| bounds | with no crop, splats outside the 0.1-99.9 percentile box (grown by half its size per side) are dropped as far outliers |
 | frame | recentre on the crop, `--up x\|y\|z\|-x\|-y\|-z` (the input axis that points up; COLMAP-based captures are often `-y`) rotated to +y, scaled so the crop half-diagonal is `--size` (4) units |
 
 Why `--select cells`: in a capture, splats grow away from the subject. A
@@ -78,7 +79,23 @@ where).
 
 ```sh
 python3 tools/preview.py point_cloud.ply --auto-crop --up -y --sheet out/preview.png --scene-out out/scene.bin
+# sweep: one sheet per combination, the same reference renders and cameras, then a ranking
+python3 tools/preview.py assets/Plant.ply --up -y --sheet out/plant/sheet.png \
+    --vary importance area volume --vary max-splats 2000 3500 4900 --vary scale-boost 1.0 1.2
 ```
+
+The reader takes binary PLY (either endianness) or ASCII, with LF or CRLF
+headers. It ignores extra properties, comments and elements after the vertices.
+Rows with any non-finite raw field are dropped. `make test` covers these cases
+(`tools/test_ply_inputs.py`).
+
+## The device scene
+
+The app ships with `assets/plant.bin`: a real capture (`assets/Plant.ply`,
+1,053,563 splats, hand-cropped in SuperSplat, not in git) made with `make plant`
+(`--up -y --importance area --max-splats 4900 --scale-boost 1.2`). `make`,
+`make check` and `make run` use `DEVICE_SCENE` (default `assets/plant.bin`).
+The tests keep the synthetic `assets/scene.bin`.
 
 The device build checks the linked `.data + .bss` plus the 16 KB stack
 reserve against the 140 KB limit. It also links once with the scene as
@@ -107,7 +124,7 @@ what is wrong.
 **Option B: command line**
 
 ```sh
-make run        # npx nwlink@0.0.19 install-nwa -d assets/scene.bin target/splatcalc.nwa
+make run        # npx nwlink@0.0.19 install-nwa -d assets/plant.bin target/splatcalc.nwa
 ```
 
 This also uses WebUSB from Node. On Linux you may need a udev rule for the
