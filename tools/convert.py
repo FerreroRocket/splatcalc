@@ -20,7 +20,7 @@ Usage:
       [--crop X0 Y0 Z0 X1 Y1 Z1 | --crop CX CY CZ R | --auto-crop [PCT]]
       [--up -y] [--min-opacity 0.05] [--max-scale 0.05] [--min-neighbours 3]
       [--select cells|global] [--reduce prune|merge] [--opacity-merge 1.0]
-      [--scale-boost 1.0] [--size 4]
+      [--scale-boost 1.0] [--size 4] [--align-to original.ply]
 """
 import argparse
 import struct
@@ -484,8 +484,20 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     add_args(ap)
     ap.add_argument("-o", "--output", default="assets/scene.bin")
+    ap.add_argument("--align-to", metavar="REF.ply",
+                    help="another capture of the same scene (say the original of a retrained "
+                         "run): register onto it (tools/align.py), then convert in its frame "
+                         "(its default crop; --up is the reference's up axis)")
     args = parse_args(ap)
-    res = build(args)
+    if args.align_to:
+        import align
+        ref_args = parse_args(ap, [args.align_to, f"--up={args.up}"])
+        ref = build(ref_args, log=lambda *a: None)
+        other = load(args.input)
+        T, _ = align.register_acts(other, ref["act"], ref["cropped"])
+        res = build(args, act=align.transform_act(other, T), frame_from=ref)
+    else:
+        res = build(args)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_bytes(res["blob"])
     print(f"{'wrote':<14} {args.output}")

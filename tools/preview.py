@@ -16,8 +16,11 @@ cameras, each giving its own sheet, then a ranking and one --summary sheet
   --config "LABEL: [other.ply] OPTIONS"   one explicit configuration (repeatable)
   --configs FILE             one --config per line (# comments)
 Configuration options override the command line's. Another .ply (say a
-retrained capture of the same scene) is converted in the reference's frame,
-so it lines up; if it does not exist yet its row is a placeholder.
+retrained capture of the same scene, trained in its own coordinate system) is
+registered onto the main one (tools/align.py: a similarity fitted by ICP),
+moved into its coordinates and converted with its --up and frame, so every row
+is seen by the same cameras; its own --up is ignored. If it does not exist yet
+its row is a placeholder.
 
 Usage:
   python3 tools/preview.py capture.ply [convert.py options] [--bg 808080]
@@ -33,6 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
+import align
 import convert
 from splatlib import (H, W, abs_diff_x4, compare_sheet, composite, draw_text, fit_distance,
                       parse_bg, parse_scene, psnr, render_original, render_quantised, write_png)
@@ -149,7 +153,11 @@ def main(argv=None):
             summary.append((label, None, None, None))
             continue
         if c.input not in acts:
-            acts[c.input] = convert.load(c.input)
+            other = convert.load(c.input)
+            T, _ = align.register_acts(other, ref_res["act"], ref_res["cropped"])
+            acts[c.input] = align.transform_act(other, T)
+        if c.input != args.input:
+            c.up = args.up
         res = convert.build(c, act=acts[c.input], frame_from=ref_res)
         if args.scene_out:
             Path(args.scene_out).parent.mkdir(parents=True, exist_ok=True)

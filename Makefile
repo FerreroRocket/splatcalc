@@ -91,7 +91,7 @@ $(NWA): $(DEV_OBJ) $(DEV_DIR)/icon.o
 # Link once with the scene as external data (as the installer does) and
 # report where it lands. The renderer reads it with memcpy, so any alignment
 # works; misalignment only costs a little speed, hence a warning.
-$(DEV_DIR)/$(APP).elf: $(NWA) $(DEVICE_SCENE)
+$(DEV_DIR)/$(APP).elf: $(NWA) $(DEVICE_SCENE) $(SCENE_STAMP)
 	@echo "ELF     $@ (external data $(DEVICE_SCENE))"
 	$(Q)$(NWLINK) nwa-elf -d $(DEVICE_SCENE) $< $@
 	$(Q)addr=$$($(NM) $@ | awk '$$3 == "_eadk_external_data_start" { print $$1 }'); \
@@ -111,6 +111,12 @@ $(BG_STAMP):
 	$(Q)mkdir -p $(GEN_DIR) && rm -f $(GEN_DIR)/bg-*.stamp && touch $@
 $(DEV_DIR)/viewer.o: $(BG_STAMP)
 
+# The linked app embeds DEVICE_SCENE: a stamp per scene path relinks it when that changes
+# (the timestamps alone would keep an app linked with another scene).
+SCENE_STAMP = $(GEN_DIR)/scene-$(subst /,_,$(DEVICE_SCENE)).stamp
+$(SCENE_STAMP):
+	$(Q)mkdir -p $(GEN_DIR) && rm -f $(GEN_DIR)/scene-*.stamp && touch $@
+
 $(DEV_DIR)/%.o: src/%.c $(CAMERAS_H) | $(DEV_DIR)
 	@echo "CC      $<"
 	$(Q)$(CC_DEVICE) $(DEV_CFLAGS) -c $< -o $@
@@ -128,7 +134,7 @@ $(CAMERAS_H): $(CAMERAS) tools/gen_cameras.py
 .PHONY: check
 check: $(DEV_DIR)/$(APP).bin
 
-$(DEV_DIR)/$(APP).bin: $(NWA) $(DEVICE_SCENE)
+$(DEV_DIR)/$(APP).bin: $(NWA) $(DEVICE_SCENE) $(SCENE_STAMP)
 	@echo "BIN     $@ (external data $(DEVICE_SCENE))"
 	$(Q)$(NWLINK) nwa-bin -d $(DEVICE_SCENE) $< $@
 
@@ -159,6 +165,7 @@ test: headers desktop
 	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN) --out out
 	$(Q)$(PYTHON) tools/test_convert.py --bin $(DESK_BIN) --out out/convert_test
 	$(Q)$(PYTHON) tools/test_ply_inputs.py --out out/ply_inputs
+	$(Q)$(PYTHON) tools/test_align.py
 
 # Overwrite the golden image with the current desktop output. Look at it first.
 .PHONY: golden
@@ -191,6 +198,15 @@ capture:
 .PHONY: plant
 plant:
 	$(Q)$(PYTHON) tools/convert.py $(PLANT_PLY) $(PLANT_ARGS) -o assets/plant.bin
+
+# Retrained captures (not in git), registered onto Plant.ply (upright, same framing) and
+# reduced to 4900; the 10k run merged (stage 9a sweep: merge 25.6 dB vs prune 24.9).
+# Install one with: make run DEVICE_SCENE=assets/plant10k.bin
+RETRAINED_ARGS ?= --align-to $(PLANT_PLY) --up -y --max-splats 4900 --min-neighbours 0 --max-scale 1
+.PHONY: plant-retrained
+plant-retrained:
+	$(Q)$(PYTHON) tools/convert.py assets/plant4900.ply $(RETRAINED_ARGS) -o assets/plant4900.bin
+	$(Q)$(PYTHON) tools/convert.py assets/plant10k.ply $(RETRAINED_ARGS) --reduce merge -o assets/plant10k.bin
 
 # Stage 9a comparison: prune vs merge, black vs grey, retrained capped captures
 # (assets/plant_cap*.ply, placeholders until present). About 10 minutes.

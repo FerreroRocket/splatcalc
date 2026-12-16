@@ -94,8 +94,13 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 - `make BG=RRGGBB`: background colour baked into the device app (default 000000). The
   renderer composites it in the strip finalise (C + T x bg), never in the inner loop.
 - `make sweep-plant`: `tools/sweeps/plant.txt` configurations through `preview.py` ->
-  `out/plant9a/summary.png` (about 3 minutes). Drop retrained `assets/plant_cap*.ply` in to fill
-  their placeholder rows.
+  `out/plant9a/summary.png` (about 5 minutes). Retrained captures (`assets/plant4900.ply`,
+  `assets/plant10k.ply`, not in git) come from their own training run, in other coordinates:
+  `tools/align.py` registers them onto Plant.ply (similarity, trimmed ICP from 72 starts, ~80 s)
+  before conversion. Missing ones are placeholder rows.
+- `make plant-retrained`: those two -> `assets/plant4900.bin`, `assets/plant10k.bin` (via
+  `convert.py --align-to assets/Plant.ply`: upright, framed as plant.bin). Install one with
+  `make run DEVICE_SCENE=assets/plant10k.bin`; the app relinks when DEVICE_SCENE changes.
 - `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
   `.pydeps/` to PYTHONPATH when it exists). Run them in that order: `make goldens` re-converts

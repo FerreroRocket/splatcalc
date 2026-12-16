@@ -142,7 +142,8 @@ output, and a commit. See `CLAUDE.md`.
   for the device, `--bg` for the desktop binary and preview.py. Default black: the
   goldens are unchanged.
 - `preview.py --config/--configs`: explicit configurations, other .ply files converted in
-  the reference's frame (`build(frame_from=...)`), placeholders for missing files, and
+  the reference's frame (`build(frame_from=...)`, after `tools/align.py` registers them onto
+  it: a retrained run has its own coordinates), placeholders for missing files, and
   one `--summary` sheet. `make sweep-plant` runs `tools/sweeps/plant.txt`.
 - Plant.ply at 4900 splats, mean PSNR vs the full original over 4 poses (each background
   against the original on the same background):
@@ -153,7 +154,9 @@ output, and a commit. See `CLAUDE.md`.
   | merge, opacity x0.7 | 28.16 | 27.90 |
   | merge, opacity x0.85 | 28.78 | 28.58 |
   | merge, opacity x1.0 | **29.26** | 29.07 |
-  | retrained cap4900 / cap10k | placeholders (assets/plant_cap4900.ply, plant_cap10k.ply) | |
+  | retrained, 4900 cap (assets/plant4900.ply) | 25.65 | 24.14 |
+  | retrained, 10k cap, merged to 4900 | 25.59 | |
+  | retrained, 10k cap, pruned to 4900 | 24.92 | |
 
   Merge is +5.7 dB, and visibly so: solid leaves and pot instead of speckle. Grey helps
   prune (its holes are in the bright leaves) but not merge. Merge's remaining gaps are in
@@ -163,3 +166,13 @@ output, and a commit. See `CLAUDE.md`.
 - Next: the device bench; the retrained capped captures in the same sweep. Opacity-merge
   above 1 would only hit the 0.99 clamp, so the next knobs are the cluster count per
   region and the colour weight.
+- Retrained 4900-splat run (LichtFeld, "mrnf", 30k iterations): trained in another
+  coordinate system (up is -x there; `tools/align.py` finds scale 0.96 and a 94 degree rotation,
+  best start 0.066 vs 0.140 for the next). Registered, it lines up with the original (the
+  difference image is edge outlines only). Sharpest leaves of any 4900-splat scene, but the pot
+  is soft and see-through, and the white paper under the pot is missing. It also costs about
+  20% more raster time than the merge. Merge stays the device scene.
+- Retrained 10k run: registered the same way (scale 0.96, 50 degrees). Merging it to 4900 (median 2
+  splats per cluster) beats pruning it, but neither beats merging the full capture. Both
+  retrained runs ship as alternative device scenes (`make plant-retrained`,
+  `convert.py --align-to`); plant.bin stays the default.

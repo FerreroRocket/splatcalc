@@ -81,7 +81,8 @@ where).
 ```sh
 python3 tools/preview.py point_cloud.ply --auto-crop --up -y --bg grey --sheet out/preview.png --scene-out out/scene.bin
 # explicit configurations (a file of "LABEL: [other.ply] OPTIONS" lines) and one summary sheet;
-# other .ply files are converted in the main file's frame, and missing ones become placeholders
+# other .ply files (retrained runs, in their own coordinates) are registered onto the main one
+# by tools/align.py, then converted in its frame; missing ones become placeholders
 make sweep-plant   # tools/sweeps/plant.txt -> out/plant9a/summary.png
 # sweep: one sheet per combination, the same reference renders and cameras, then a ranking
 python3 tools/preview.py assets/Plant.ply --up -y --sheet out/plant/sheet.png \

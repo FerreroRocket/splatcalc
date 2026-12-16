@@ -15,9 +15,10 @@ merge op0.85 grey:    --reduce merge --max-splats 4900 --opacity-merge 0.85 --bg
 merge op1.0 black:    --reduce merge --max-splats 4900 --opacity-merge 1.0 --bg black
 merge op1.0 grey:     --reduce merge --max-splats 4900 --opacity-merge 1.0 --bg grey
 
-# Retrained with a splat cap (drop the files in; no isolation filter: every splat of a
-# capped training run is there on purpose). cap10k is reduced to the device's 4900.
-cap4900 black:        assets/plant_cap4900.ply --reduce prune --max-splats 4900 --min-neighbours 0 --bg black
-cap4900 grey:         assets/plant_cap4900.ply --reduce prune --max-splats 4900 --min-neighbours 0 --bg grey
-cap10k prune grey:    assets/plant_cap10k.ply --reduce prune --max-splats 4900 --min-neighbours 0 --bg grey
-cap10k merge grey:    assets/plant_cap10k.ply --reduce merge --max-splats 4900 --opacity-merge 0.85 --min-neighbours 0 --bg grey
+# Retrained with a splat cap, in their own training coordinates: preview.py registers them onto
+# Plant.ply (tools/align.py) first. Every splat of a capped run is there on purpose: no isolation
+# or scale filter. plant10k.ply is reduced to the device's 4900.
+retrained4900 black:  assets/plant4900.ply --reduce prune --max-splats 4900 --min-neighbours 0 --max-scale 1 --bg black
+retrained4900 grey:   assets/plant4900.ply --reduce prune --max-splats 4900 --min-neighbours 0 --max-scale 1 --bg grey
+retrained10k prune:   assets/plant10k.ply --reduce prune --max-splats 4900 --min-neighbours 0 --max-scale 1 --bg black
+retrained10k merge:   assets/plant10k.ply --reduce merge --max-splats 4900 --min-neighbours 0 --max-scale 1 --bg black
