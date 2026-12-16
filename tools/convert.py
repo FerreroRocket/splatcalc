@@ -13,7 +13,7 @@ Pipeline (see docs/FORMAT.md), printing the splat count before and after each st
                 into one Gaussian by moment matching
   5. boost      --scale-boost enlarges the survivors to fill pruning holes
   6. frame      recentre on the crop, rotate --up to +y, scale to --size
-  7. quantise   scene.bin v2
+  7. quantise   scene.bin v3 (docs/FORMAT.md)
 
 Usage:
   python3 tools/convert.py input.ply [-o assets/scene.bin] [--max-splats 4500]
@@ -30,8 +30,8 @@ from pathlib import Path
 
 import numpy as np
 
-from splatlib import (HEADER_FMT, MAGIC, Q, SPLAT_DTYPE, VERSION, activate,
-                      cov_to6, covariance, read_ply, rgb565_encode)
+from splatlib import (A_MAX, DCUT, HEADER_FMT, MAGIC, Q, SPLAT_DTYPE, VERSION, activate,
+                      cov_from6, cov_to6, covariance, read_ply, rgb565_encode)
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MIN_SCALE = 1e-7       # a splat whose largest axis is smaller than this is degenerate
@@ -459,24 +459,43 @@ def full_original(res):
     return {"pos": pos, "cov": cov, "color": act["color"][idx], "opacity": act["opacity"][idx]}
 
 
+def f16_up(x):
+    """float16 >= x (x >= 0): round to nearest, then step up if that went down."""
+    h = np.asarray(x, np.float64).astype(np.float16)
+    low = h.astype(np.float64) < x
+    h[low] = np.nextafter(h[low], np.float16(np.inf))
+    return h
+
+
 def quantise(pos, cov, color, opacity):
-    """scene.bin v2 bytes from output-frame parameters. Returns (blob, bmin, bmax)."""
+    """scene.bin v3 bytes from output-frame parameters. Returns (blob, bmin, bmax).
+
+    View-independent work done here, not per frame on the device: one position
+    scale for all axes (the device folds it into the camera), covariances as
+    float16 (one conversion instruction each), alpha clamped to A_MAX, and r3,
+    a bound on the 3D ellipsoid's cutoff radius sqrt(DCUT[alpha] * lambda_max)
+    for the device's early cull."""
     n = len(pos)
     cov6 = cov_to6(cov)
     bmin, bmax = pos.min(axis=0), pos.max(axis=0)
     bmin, bmax = bmin.astype(np.float32).astype(np.float64), bmax.astype(np.float32).astype(np.float64)
-    center = (bmin + bmax) / 2
-    half = np.maximum((bmax - bmin) / 2, 1e-6)
-    pos_q = np.clip(np.round((pos - center) / half * Q), -Q, Q).astype(np.int16)
-    cov_scale = float(np.float32(max(np.abs(cov6).max(), 1e-30) / Q))
-    cov_q = np.clip(np.round(cov6 / cov_scale), -Q, Q).astype(np.int16)
+    offset = ((bmin + bmax) / 2).astype(np.float32).astype(np.float64)
+    pos_scale = float(np.float32(max(np.abs(pos - offset).max(), 1e-6) / Q))
+    pos_q = np.clip(np.round((pos - offset) / pos_scale), -Q, Q).astype(np.int16)
+    # float16 holds up to 65504: scale the largest entry to 2^14.
+    cov_scale = float(np.float32(max(np.abs(cov6).max(), 1e-30) / 16384))
+    cov_h = (cov6 / cov_scale).astype(np.float16)
+    alpha = np.clip(np.round(opacity * 255), 0, A_MAX).astype(np.uint8)
+    lam = np.linalg.eigvalsh(cov_from6(cov_h.astype(np.float64) * cov_scale))[:, -1]
+    r3 = f16_up(np.sqrt(DCUT[alpha].astype(np.float64) * np.maximum(lam, 0)) * (1 + 2 ** -10))
 
     splats = np.zeros(n, SPLAT_DTYPE)
     splats["pos"] = pos_q
-    splats["cov"] = cov_q
+    splats["cov"] = cov_h
     splats["rgb565"] = rgb565_encode(color)
-    splats["opacity"] = np.clip(np.round(opacity * 255), 0, 255).astype(np.uint8)
-    header = struct.pack(HEADER_FMT, MAGIC, VERSION, n, *bmin, *bmax, cov_scale)
+    splats["alpha"] = alpha
+    splats["r3"] = r3
+    header = struct.pack(HEADER_FMT, MAGIC, VERSION, n, *bmin, *bmax, cov_scale, *offset, pos_scale)
     return header + splats.tobytes(), bmin, bmax
 
 

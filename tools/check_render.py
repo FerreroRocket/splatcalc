@@ -5,7 +5,7 @@ resolution (pixel-doubled) against tests/golden/<pose>_lo.png. Both come from
 the numpy reference (splatlib.raster_device, the packed-a spec). It PASSES
 when every packed-a image reaches --min-psnr. The desktop-only reference
 raster (base, --reference) is rendered too and reported, not gated.
-Also checks that src/exp_lut.h and splatlib.TABLE_MAX match the C side, that
+Also checks that src/opacity_lut.h and splatlib.TABLE_MAX match the C side, that
 the C fitted camera (--fit) matches splatlib.fit_distance, and prints the
 raster diagnostics.
 
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from gen_exp_lut import render_header
+from gen_opacity_lut import render_header
 from splatlib import (H, TABLE_MAX, W, fit_distance, load_cameras, parse_bg, psnr, read_png,
                       read_ppm, read_scene, render_quantised)
 
@@ -91,11 +91,13 @@ def main():
     ap.add_argument("--golden", default="tests/golden")
     ap.add_argument("--out", default="out")
     ap.add_argument("--min-psnr", type=float, default=38.0)
+    ap.add_argument("--gated-only", action="store_true",
+                    help="only the gated raster and the PSNR gate (no base reference, fit or bg checks)")
     args = ap.parse_args()
 
     ok = True
-    if Path("src/exp_lut.h").read_text() != render_header():
-        print("FAIL    src/exp_lut.h is stale: run python3 tools/gen_exp_lut.py")
+    if Path("src/opacity_lut.h").read_text() != render_header():
+        print("FAIL    src/opacity_lut.h is stale: run python3 tools/gen_opacity_lut.py")
         ok = False
     m = re.search(r"#define RENDER_TABLE_MAX\s+(\d+)", Path("src/budget.h").read_text())
     if not m or int(m.group(1)) != TABLE_MAX:
@@ -107,6 +109,8 @@ def main():
     summary = []
     bufs = ""
     for name, flags, gated in RASTERS:
+        if args.gated_only and not gated:
+            continue
         print(f"\n== {name}{'' if gated else ' (desktop reference: reported, not gated)'}")
         print(f"{'pose':<10} {'full dB':>8} {'half dB':>8} {'visible':>7} {'drop':>5}"
               f" {'proj':>6} {'sort':>6} {'rast':>6} {'push':>6}  ms (desktop)")
@@ -129,20 +133,22 @@ def main():
             diag.append((pose["name"], st))
 
         print(f"{'pose':<10} {'overlaps':>8} {'px_eval':>8} {'saturated':>9} {'contribs':>8}"
-              f" {'term %':>6} {'ns/px':>6} {'area':>6}   (full res)")
+              f" {'term %':>6} {'ns/px':>6} {'rows':>6} {'px/row':>6}   (full res)")
         for pname, st in diag:
             ns = st["raster_us"] * 1000 / st["px_evaluated"] if st["px_evaluated"] else 0
-            area = st["bbox_area"] / st["visible"] if st["visible"] else 0
+            span = st["px_evaluated"] / st["rows"] if st["rows"] else 0
             print(f"{pname:<10} {st['overlaps']:>8} {st['px_evaluated']:>8} {st['px_saturated']:>9}"
-                  f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f} {area:>6.0f}")
+                  f" {st['contribs']:>8} {100 * st['px_terminated'] / (W * H):>6.1f} {ns:>6.1f}"
+                  f" {st['rows']:>6} {span:>6.1f}")
         if diag:
             px = sum(st["px_evaluated"] for _, st in diag)
             us = sum(st["raster_us"] for _, st in diag)
             summary.append((name + ("" if gated else "*"), worst, px / len(diag), us / len(diag) / 1000,
                             us * 1000 / px if px else 0))
 
-    ok &= check_fit(args, cams)
-    ok &= check_bg(args, cams)
+    if not args.gated_only:
+        ok &= check_fit(args, cams)
+        ok &= check_bg(args, cams)
     print(f"\n{'raster':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
           "   (full res, mean over poses)")
     for v, worst, px, ms, ns in summary:
@@ -150,7 +156,7 @@ def main():
     print("* reference (desktop only): reported, not gated")
     print(bufs)
     print("timings are desktop wall-clock (ASan/UBSan build unless SANITIZE= is set)")
-    print(f"{'PASS' if ok else 'FAIL'}    C renderer vs tests/golden, full and half res (min {args.min_psnr} dB)")
+    print(f"{'PASS' if ok else 'FAIL'}    C renderer vs {args.golden}, full and half res (min {args.min_psnr} dB)")
     return 0 if ok else 1
 
 

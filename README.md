@@ -159,7 +159,8 @@ src/            C sources
   render.c/.h     splat renderer (project, radix sort, strip frame, camera fit)
   raster.c        the device raster (packed-a)
   raster_ref.c    desktop-only reference raster (base), reported by make test
-  scene_format.h  scene.bin layout; exp_lut.h (generated)
+  scene_format.h  scene.bin layout (v3) and the record reader
+  fpu.h           VFP conversions, exp2 polynomials; opacity_lut.h (generated)
 tools/          Python: converter, preview, reference renderer, goldens, tests (see docs/FORMAT.md)
 assets/         icon.png, test_scene.ply (synthetic), scene.bin (converted)
 tests/          cameras.json (6 orbit poses; becomes build/gen/cameras.h), golden/ reference frames
@@ -169,14 +170,19 @@ docs/           PLAN.md milestones, FORMAT.md scene.bin layout
 
 ## Raster
 
-The device has one raster, **packed-a**: one u32 per pixel (T + R8G8B8),
-one load and one store per blended pixel, exp via 2^-y (shift + quadratic, no
-LUT), premultiplied colour with a saturating add, and per row only the x
-interval where alpha can be nonzero. `tools/splatlib.py` (`raster_device`) is
-its bit-level specification, and the goldens come from it. `make test` needs
->= 38 dB (it gets 53-71). The stage 5-6 `base` raster (RGB565 running
-average, float d, divides) stays as a desktop-only reference, rendered and
-reported by `make test` but not gated (37.97-42.9 dB).
+The device has one raster, **packed-a**: one u32 per pixel (T + R8G8B8
+premultiplied), one load and one store per blended pixel, 24 instructions per
+pixel. Each row of a splat gets its exact span (one sqrt) and its first alpha
+from an exp2 polynomial; along the row alpha follows a float recurrence
+(g *= r, r *= k: two multiplies, no exp per pixel). The colour blend is R and B
+in one multiply under the 0x00FF00FF mask, G in another, a UQADD8 saturating
+add, and one multiply for the weight (a T + 128) >> 8.
+`tools/splatlib.py` (`raster_device`) is its bit-level specification. The
+goldens in `tests/golden/` are the stage 9 renders, kept as a fixed reference:
+`make test` needs >= 38 dB against them (it gets 41.3-44.9), and against
+`tests/golden/plant/` (two poses of plant4900.bin from the current spec). The
+stage 5-6 `base` raster (RGB565 running average, float d, divides) stays as a
+desktop-only reference, rendered and reported by `make test` but not gated.
 
 Bench screen (0): the scene's splat count, then one line per fitted orbit pose
 (yaw, distance, visible and dropped splats, raster ms, kpx evaluated, ns per
@@ -190,5 +196,9 @@ Microbenchmark screen (Toolbox), in ns per iteration:
 - flash: 32-bit reads over 64 KB of the scene
 - lutR / lutF: the LCG plus one byte from a 256-B table in RAM / in flash
 - udiv: the LCG plus one UDIV
+- raster ns: px / row / skip: the real raster on synthetic tables: per pixel
+  of a 360-px-wide splat, per row span of tall 1-2 px splats (without its
+  pixels), and per table entry that misses the strip. Then the same in cycles
+  at 550 MHz, with the mean span length of the row test.
 
 Then the buffer addresses.

@@ -10,8 +10,12 @@ The original is the input .ply run through the same tools/convert.py options
 that made scene.bin (convert.full_original: every splat in the crop, in the
 output frame), which is checked by re-converting and comparing bytes.
 
+With --spec-only, only the device-path renders are written (no original, no
+sheet, no re-conversion): for scenes whose .ply is not in git, such as the
+plant goldens (make plant-goldens).
+
 Usage: python3 tools/make_golden.py [--scene assets/scene.bin] [--cameras tests/cameras.json]
-                                    [--out tests/golden] -- input.ply [convert.py options]
+                                    [--out tests/golden] [--spec-only] -- input.ply [convert.py options]
 """
 import argparse
 import sys
@@ -30,6 +34,7 @@ def main():
     ap.add_argument("--scene", default="assets/scene.bin")
     ap.add_argument("--cameras", default="tests/cameras.json")
     ap.add_argument("--out", default="tests/golden")
+    ap.add_argument("--spec-only", action="store_true")
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
     args = ap.parse_args(argv[:split])
@@ -39,6 +44,16 @@ def main():
 
     cams = load_cameras(args.cameras)
     scene = read_scene(args.scene)
+    if args.spec_only:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        for pose in cams["poses"]:
+            st = {}
+            write_png(out / f"{pose['name']}.png", render_quantised(scene, pose, cams, st))
+            write_png(out / f"{pose['name']}_lo.png", render_quantised(scene, pose, cams, scale=2))
+            print(f"{pose['name']:<10} visible {st['visible']} dropped {st['dropped']}")
+        print(f"wrote {2 * len(cams['poses'])} goldens to {out}")
+        return
     res = convert.build(conv_args, log=lambda *a: None)
     if res["blob"] != Path(args.scene).read_bytes():
         sys.exit(f"error: {args.scene} was not made from {conv_args.input} with these options "

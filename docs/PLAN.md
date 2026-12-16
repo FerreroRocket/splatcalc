@@ -176,3 +176,40 @@ output, and a commit. See `CLAUDE.md`.
   splats per cluster) beats pruning it, but neither beats merging the full capture. Both
   retrained runs ship as alternative device scenes (`make plant-retrained`,
   `convert.py --align-to`); plant.bin stays the default.
+
+## 10. Speed on the real scene (built, awaiting the device bench)
+Bench scene: `assets/plant4900.bin`. Device before (stage 9, v2): projection ~10 ms
+(~1,100 cycles per splat), raster 76-97 ms, 160-185 ns/px, 400-600 kpx/frame.
+
+- Format v3 (`docs/FORMAT.md`): one position scale (folded into the camera), float16
+  covariances (`vcvtb/vcvtt`), alpha <= 252, and `r3` (3D cutoff radius) per splat.
+  Records are read as 6 aligned words with funnel shifts (no memcpy to the stack),
+  with a prefetch 4 records ahead.
+- Projection: all view constants folded before the loop; per kept splat 242
+  instructions, 2 divides (1/z, 1/det), 1 sqrt, no eigenvalues. The screen extents are
+  the conic's exact box, sqrt(dcut a) and sqrt(dcut c). An off-screen splat is culled
+  from r3 before Σ is decoded. The entry goes out as 4 word stores, and the table
+  length lives in a register (it used to be a RAM store per splat). Estimate ~350-450
+  cycles per splat with flash, so ~2-3 ms for 4900; target < 4 ms.
+- Raster pixel loop: **24 instructions** (stage 9: ~47), 1 load + 1 store, no stack.
+  Alpha follows a float recurrence along the row (g *= r, r *= k). R and B are blended
+  in one multiply under 0x00FF00FF, G in another, with UQADD8 and T -= wq in one
+  sub. The weight is (a T + 128) >> 8, with alpha in 1/256 units, so no divide by 255.
+- Per row span: ~85 instructions besides its pixels (23 for the exact span: one
+  vsqrt, vcvtm/vcvtp; 32 for the first alpha: degree-4 exp2; 24 for the recurrence
+  when the span is longer than 1 px; 5 for the loop), about 100 cycles. The microbench
+  screen measures it on the device (`raster ns: px / row / skip`, and in cycles).
+- Strips: each strip compacts the sorted list in place (an entry is kept while it has
+  rows below), and an entry is skipped on its first word alone.
+- Cutoff: the raster stops where alpha falls below 2/256 (1/256 moves a channel at most
+  one level). Spans are ~10% shorter, and against the old goldens PSNR goes up
+  (41.3 -> 43.1 dB). Entries whose bfloat16 conic rounds to not positive definite
+  are skipped (spec and C agree; one needle per plant pose drew a streak before).
+- Gate: C vs the stage 9 goldens min 43.11 dB (kept as a fixed reference); new
+  `tests/golden/plant/` (two poses of plant4900.bin from the spec, `make plant-goldens`):
+  C vs spec 66.5-81.3 dB.
+- Desktop counters, 6 bench poses (yaw 30 + 60k, pitch 20, fitted), plant4900:
+  px evaluated 527 k -> 449 k (-15%), overlaps 9165 -> 8454, 60 k row spans/frame
+  (7.4 px each). Desktop x86 times barely move (caches, fast float): the device bench decides.
+- Device bench: `out/bench/splatcalc_before.nwa` with `out/bench/plant4900_v2.bin`
+  vs `make run DEVICE_SCENE=assets/plant4900.bin`.

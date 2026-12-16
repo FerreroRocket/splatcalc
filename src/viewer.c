@@ -244,6 +244,23 @@ static void run_microbench(const uint8_t *scene, size_t size) {
   put_s(&l, " udiv");
   put_tenths_w(&l, mb.udiv, 5);
   platform_text(0, text_row(row++), l.buf, YELLOW, BLACK);
+  line_reset(&l);
+  put_s(&l, "raster ns: px");
+  put_tenths_w(&l, mb.rast_px, 5);
+  put_s(&l, " row");
+  put_tenths_w(&l, mb.rast_row, 6);
+  put_s(&l, " skip");
+  put_tenths_w(&l, mb.rast_skip, 5);
+  platform_text(0, text_row(row++), l.buf, GREEN, BLACK);
+  line_reset(&l);
+  put_s(&l, "cycles @550: px");
+  put_tenths_w(&l, (mb.rast_px * 55u + 50u) / 100u, 5);
+  put_s(&l, " row");
+  put_tenths_w(&l, (mb.rast_row * 55u + 50u) / 100u, 6);
+  put_s(&l, " (");
+  put_tenths_w(&l, mb.rast_row_px, 3);
+  put_s(&l, " px/row)");
+  platform_text(0, text_row(row++), l.buf, GREEN, BLACK);
 
   render_buffers_t b;
   render_buffers(&b);

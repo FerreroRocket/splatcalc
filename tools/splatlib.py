@@ -148,13 +148,34 @@ def cov_from6(c6):
 # ------------------------------------------------------------ scene.bin ----
 
 MAGIC = b"SPLT"
-VERSION = 2
-HEADER_FMT = "<4sHH3f3ff"            # 36 bytes, then the splats
-SPLAT_DTYPE = np.dtype([("pos", "<i2", 3), ("cov", "<i2", 6),
-                        ("rgb565", "<u2"), ("opacity", "u1"), ("pad", "u1", 3)])
-assert struct.calcsize(HEADER_FMT) == 36 and SPLAT_DTYPE.itemsize == 24
+VERSION = 3
+# magic, version, count, bbox_min[3], bbox_max[3], cov_scale, pos_offset[3], pos_scale
+HEADER_FMT = "<4sHH3f3ff3ff"         # 52 bytes, then the splats
+SPLAT_DTYPE = np.dtype([("pos", "<i2", 3), ("cov", "<f2", 6), ("rgb565", "<u2"),
+                        ("alpha", "u1"), ("pad", "u1"), ("r3", "<f2")])
+assert struct.calcsize(HEADER_FMT) == 52 and SPLAT_DTYPE.itemsize == 24
 
 Q = 32767
+A_MAX = 252          # alpha is stored clamped to 0.99 * 255
+
+
+# The raster's alpha is in 1/256 units: a = rint(A' 2^-(L d)) with A' = A 256/255
+# (L = LOG2E_HALF, so 2^-(L d) = exp(-d/2)), and the blend weight is
+# (a T + 128) >> 8: a T / 255 with no divide. The stored conic is pre-scaled
+# by L, so the device works in exponents of 2 directly. Per A (float32, as
+# the C table src/opacity_lut.h):
+#   LOG2A   log2(A 256/255): alpha = 2^(LOG2A - L d)
+#   DCUT_L  LOG2A - log2(1.5): alpha rounds to 0 or 1 where L d > DCUT_L
+#           (A' 2^-Ld < 3/2). The raster stops there: an alpha of 1/256 moves
+#           a channel by at most one level, and the spans are ~10% shorter
+#           (~20% fewer pixels) than at the alpha >= 1 edge.
+#   DCUT    DCUT_L / L: the same cutoff for d itself (projection extents, r3)
+# All 0 where A' <= 3/2 (A <= 1): never drawn (culled in projection).
+LOG2E_HALF = np.float32(0.5 / math.log(2.0))
+_A = np.arange(256)
+LOG2A = np.where(_A > 0, np.log2(np.maximum(_A, 1) * 256.0 / 255.0), 0).astype(np.float32)
+DCUT_L = np.maximum(LOG2A - np.float32(math.log2(1.5)), 0).astype(np.float32)
+DCUT = (DCUT_L / LOG2E_HALF).astype(np.float32)
 
 
 def rgb565_encode(rgb):
@@ -181,22 +202,24 @@ def parse_scene(data, path="scene.bin"):
     """Dequantise scene.bin bytes (float64)."""
     magic, ver, count, *rest = struct.unpack_from(HEADER_FMT, data, 0)
     if magic != MAGIC or ver != VERSION:
-        raise ValueError(f"{path}: bad magic/version {magic!r} {ver}")
+        raise ValueError(f"{path}: bad magic/version {magic!r} {ver} (need {VERSION})")
     bmin, bmax, cov_scale = np.array(rest[0:3]), np.array(rest[3:6]), rest[6]
+    pos_offset, pos_scale = np.array(rest[7:10]), rest[10]
     off = struct.calcsize(HEADER_FMT)
     sp = np.frombuffer(data, SPLAT_DTYPE, count, off)
     off += count * SPLAT_DTYPE.itemsize
     if off != len(data):
         raise ValueError(f"{path}: size mismatch ({off} expected, {len(data)} found)")
-    center, half = (bmin + bmax) / 2, (bmax - bmin) / 2
     return {
         "count": count, "bbox_min": bmin, "bbox_max": bmax, "cov_scale": cov_scale,
-        "pos": center + sp["pos"].astype(np.float64) / Q * half,
+        "pos_offset": pos_offset, "pos_scale": pos_scale,
+        "pos": pos_offset + sp["pos"].astype(np.float64) * pos_scale,
         "cov": cov_from6(sp["cov"].astype(np.float64) * cov_scale),
         "color": rgb565_decode(sp["rgb565"]).astype(np.float64) / 255.0,
-        "opacity": sp["opacity"].astype(np.float64) / 255.0,
+        "opacity": sp["alpha"].astype(np.float64) / 255.0,
         "rgb565": sp["rgb565"].astype(np.int64),
-        "opacity_u8": sp["opacity"].astype(np.int64),
+        "opacity_u8": sp["alpha"].astype(np.int64),
+        "r3": sp["r3"].astype(np.float64),
     }
 
 
@@ -362,77 +385,55 @@ def to_rgb8(img):
 
 # ------------------------------------------------------------- device path ----
 #
-# Bit-level specification of src/render.c + src/raster.c (raster_packed_a).
-# The C renderer must make the same decisions, with float32 where C uses
-# float. The render resolution is (w, h) = (W, H) / scale with scale 1 or 2;
-# the focal length scales with h.
+# Specification of src/render.c (projection) and src/raster.c (raster_packed).
+# The C renderer makes the same decisions in float32 and fixed point; it is
+# held to it by the golden tests (>= 38 dB, in practice far closer). The
+# render resolution is (w, h) = (W, H) / scale with scale 1 or 2; the focal
+# length scales with h.
 #
 # 1. Camera: orbit_camera(..., height=h).
-# 2. Project, walking the splats in FILE order (dequantised position and covariance):
-#      cull if icut = EXP_CUT[opacity_u8] == 0 (alpha rounds to 0 everywhere)
+# 2. Project, walking the splats in FILE order (dequantised position and covariance,
+#    A = the stored alpha, 0..A_MAX, dcut = DCUT[A]):
+#      cull if A == 0
 #      t = W (p - campos); cull if t.z <= NEAR
-#      S2 = J W Sigma W^T J^T; a,c += DILATE; det = a c - b^2; cull if det <= 0
-#      conic = (c, -b, a) / det, each stored as bfloat16 (round to nearest even)
-#      lam = mid + sqrt(max(0.1, mid^2 - det))
-#      r = ceil(sqrt(icut * 9/256 * lam)) if icut < 256 else ceil(3 sqrt(lam)); r = min(r, R_MAX)
-#      u = fx x/z + w/2, v = fy y/z + h/2; cull if u+r < -1, u-r > w+1 (same for v)
+#      S2 = J W Sigma W^T J^T; a, c += DILATE; det = a c - b^2; cull if det <= 0
+#      conic = (c, -b, a) * L / det, each stored as bfloat16 (round to nearest even);
+#      L = LOG2E_HALF, so d L = ca dx^2 + 2 cb dx dy + cc dy^2 and alpha = A 2^-(d L)
+#      the ellipse d < dcut spans |x - u| <= rx = sqrt(dcut a), |y - v| <= ry = sqrt(dcut c)
+#      (its exact bounding box: no eigenvalues)
+#      u = fx x/z + w/2, v = fy y/z + h/2
+#      cull if |u - w/2| - (w/2 + 1) > rx or |v - h/2| - (h/2 + 1) > ry,
+#      and if |u - w/2| > 2000 or |v - h/2| > 2000 (keeps x16, y16 in int16)
+#      r = min(ceil(ry), R_MAX): the rows the raster visits
 #      x16 = floor(u*16 + 0.5), y16 likewise (12.4 fixed point)
-#      bbox from uq = x16/16: x0 = max(0, floor(uq - r)), x1 = min(w, ceil(uq + r) + 1)
-#      cull if the bbox is empty
 #      key = clamp(floor((z - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 #      with zmin, zmax = D -/+ R (D = camera distance, R = bbox half-diagonal)
-#    Visible splats go into the table in file order. After TABLE_MAX entries
-#    the rest are dropped and counted.
+#    The C side may also cull earlier with the stored r3 (a bound on the 3D
+#    ellipsoid's cutoff radius): that test is conservative, so it never changes
+#    the result. Visible splats go into the table in file order. After TABLE_MAX
+#    entries the rest are dropped and counted.
 # 3. Stable sort by key: equal keys stay in file order (C: LSD radix, 2 x 8 bits).
 # 4. Raster. Each pixel is one u32: T (u8, starts at 255) and premultiplied
-#    R8 G8 B8 (start at 0). Front to back, for each pixel of the bbox:
+#    R8 G8 B8 (start at 0). Front to back, skipping an entry whose stored
+#    (bfloat16) conic is not positive definite (ca <= 0 or ca cc - cb^2 <= 0:
+#    rounding can do that to a needle; the sign is exact in float32 with one
+#    FMA), rows floor(vq - r) .. ceil(vq + r) (vq = y16/16, uq = x16/16), each
+#    pixel of the row:
 #      dx = px + 0.5 - uq, dy = py + 0.5 - vq
-#      d = ca*dx*dx + 2*cb*dx*dy + cc*dy*dy (float32; C forward-differences it in Q16)
-#      y = trunc(d * Y_SCALE) (Q16 of d/2 log2 e, so exp(-d/2) = 2^-y), y = max(y, 0)
-#      skip if y >= ycut = trunc(icut * 9/256 * Y_SCALE)
-#      a = alpha_q(y, op) (2^-y as shift + quadratic); skip if a == 0; a = min(a, A_MAX)
-#      skip if T <= T_STOP (T < 0.02)
-#      w8 = (a * T * 258 + 32768) >> 16                (~ a T / 255^2, Q8)
-#      per channel: C = min(255, C + ((c8 * w8 + 128) >> 8))   (c8: RGB565 bit-replicated)
-#      T = (T * (255 - a) + 127) // 255
+#      dL = ca*dx*dx + 2*cb*dx*dy + cc*dy*dy
+#      a = rint(2^(LOG2A[A] - dL)) = rint(A 256/255 exp(-d/2)), alpha in 1/256
+#        (<= 253; C: a float recurrence along the row)
+#      skip if dL > DCUT_L[A], a == 0 or T <= T_STOP (T < 0.02)
+#      wq = (a * T + 128) >> 8; T -= wq
+#      per channel: C = min(255, C + ((c' * wq + 128) >> 8)),
+#                   c' = (c8 * 256 + 127) // 255 (0..256; c8: RGB565 bit-replicated)
 #    Background (bg8, black by default): per channel C = min(255, C + (T * bg8 + 127) // 255).
 #    Output: RGB565 with r5 = (R * 31 + 127) // 255, g6 = (G * 63 + 127) // 255, b5 likewise.
 # 5. scale 2: each pixel is pushed as a 2x2 block.
 
 TABLE_MAX = 4960     # must equal RENDER_TABLE_MAX in src/budget.h
 R_MAX = 255
-D_MAX = 9.0
-LUT_SIZE = 256
-LUT_SCALE = np.float32(LUT_SIZE / D_MAX)
-A_MAX = 252          # 0.99 * 255
 T_STOP = 5           # t8 <= 5 means T < 0.02
-EXP_LUT = np.array([round(255 * math.exp(-0.5 * (i + 0.5) * D_MAX / LUT_SIZE))
-                    for i in range(LUT_SIZE)], dtype=np.int64)
-
-
-def _exp_cut():
-    """EXP_CUT[op]: first LUT index where (op * EXP_LUT[i] + 127) // 255 == 0
-    (LUT_SIZE = never). Defines how far a splat of opacity op reaches."""
-    cut = []
-    for op in range(256):
-        i = 0
-        while i < LUT_SIZE and (op * int(EXP_LUT[i]) + 127) // 255 > 0:
-            i += 1
-        cut.append(i)
-    return np.array(cut, dtype=np.int64)
-
-
-EXP_CUT = _exp_cut()
-Y_SCALE = np.float32(np.float32(0.5) * np.float32(1.44269504) * np.float32(65536.0))
-EXP2_C1, EXP2_C2 = 22025, 5641   # 2^-f ~ 1 - C1 f + C2 f^2 (Q15)
-
-
-def alpha_q(y, op):
-    """alpha in 0..255 (before the A_MAX clamp) for y >= 0 in Q16: op * 2^-(y/65536)."""
-    n, f = y >> 16, y & 0xFFFF
-    t = (EXP2_C2 * f) >> 16
-    q = 32768 - ((f * (EXP2_C1 - t)) >> 16)
-    return (((op * q) >> n) + 16384) >> 15
 
 
 def bf16_encode(x):
@@ -449,10 +450,10 @@ def project_device(scene, cam, w=W, h=H):
     Wm, campos, _, fx, fy, zmin, zmax = cam
     pos, cov = scene["pos"], scene["cov"]
     op = scene["opacity_u8"]
-    icut = EXP_CUT[op]
+    dcut = DCUT[op].astype(np.float64)
     t = (pos - campos) @ Wm.T
     x, y, z = t[:, 0], t[:, 1], t[:, 2]
-    ok = (icut > 0) & (z > NEAR)
+    ok = (DCUT_L[op] > 0) & (z > NEAR)
     z = np.where(ok, z, 1.0)
     covc = Wm @ cov @ Wm.T
     J = np.zeros((len(pos), 2, 3))
@@ -465,18 +466,14 @@ def project_device(scene, cam, w=W, h=H):
     det = a * c - b * b
     ok &= det > 0
     det = np.where(ok, det, 1.0)
-    conic = bf16_encode(np.stack([c / det, -b / det, a / det], 1))
-    mid = 0.5 * (a + c)
-    lam = mid + np.sqrt(np.maximum(0.1, mid * mid - det))
-    r_cut = np.ceil(np.sqrt(icut * (D_MAX / LUT_SIZE) * lam))
-    r = np.minimum(np.where(icut < LUT_SIZE, r_cut, np.ceil(3 * np.sqrt(lam))), R_MAX)
+    conic = bf16_encode(np.stack([c, -b, a], 1) * (float(LOG2E_HALF) / det)[:, None])
+    rx, ry = np.sqrt(dcut * np.maximum(a, 0)), np.sqrt(dcut * np.maximum(c, 0))
     u, v = fx * x / z + w / 2, fy * y / z + h / 2
-    ok &= (u + r >= -1) & (u - r <= w + 1) & (v + r >= -1) & (v - r <= h + 1)
+    ok &= (np.abs(u - w / 2) - (w / 2 + 1) <= rx) & (np.abs(v - h / 2) - (h / 2 + 1) <= ry)
+    ok &= (np.abs(u - w / 2) <= 2000) & (np.abs(v - h / 2) <= 2000)
+    r = np.minimum(np.ceil(ry), R_MAX)
     u, v = np.where(ok, u, 0), np.where(ok, v, 0)
     x16, y16 = np.floor(u * 16 + 0.5), np.floor(v * 16 + 0.5)
-    uq, vq = x16 / 16, y16 / 16
-    ok &= (np.minimum(w, np.ceil(uq + r) + 1) > np.maximum(0, np.floor(uq - r)))
-    ok &= (np.minimum(h, np.ceil(vq + r) + 1) > np.maximum(0, np.floor(vq - r)))
     key = np.clip(np.floor((t[:, 2] - zmin) * 65535 / (zmax - zmin) + 0.5), 0, 65535)
 
     vis = np.nonzero(ok)[0]
@@ -490,35 +487,43 @@ def project_device(scene, cam, w=W, h=H):
     return table, {"visible": len(vis), "dropped": dropped}
 
 
+def rgb_weights(rgb565):
+    """c' = (c8 * 256 + 127) // 255 per channel (0..256): colour * wq / 256 = colour * wq / 255."""
+    return (rgb565_decode(rgb565).astype(np.int64) * 256 + 127) // 255
+
+
 def raster_device(table, w=W, h=H, bg=(0, 0, 0)):
     """Step 4. Returns the RGB565 frame (h,w) as uint16."""
     C = np.zeros((h, w, 3), np.int64)          # premultiplied colour, 8 bits per channel
     T8 = np.full((h, w), 255, np.int64)
-    conic = bf16_decode(table["conic"])
-    half, two = np.float32(0.5), np.float32(2)
-    ystep = np.float32(D_MAX / LUT_SIZE)
-    rgb8 = rgb565_decode(table["rgb565"]).astype(np.int64)
+    conic = bf16_decode(table["conic"]).astype(np.float64)
+    rgbw = rgb_weights(table["rgb565"])
     for n in range(len(table["key"])):
-        uq, vq = np.float32(table["x16"][n] / 16), np.float32(table["y16"][n] / 16)
+        uq, vq = table["x16"][n] / 16, table["y16"][n] / 16
         r = int(table["r"][n])
-        x0, x1 = max(0, math.floor(uq - r)), min(w, math.ceil(uq + r) + 1)
-        y0, y1 = max(0, math.floor(vq - r)), min(h, math.ceil(vq + r) + 1)
-        dx = (np.arange(x0, x1).astype(np.float32) + half - uq)[None, :]
-        dy = (np.arange(y0, y1).astype(np.float32) + half - vq)[:, None]
+        A = int(table["op"][n])
         ca, cb, cc = conic[n]
-        d = ca * dx * dx + two * cb * dx * dy + cc * dy * dy
-        op = int(table["op"][n])
-        ycut = int(np.float32(np.float32(EXP_CUT[op]) * ystep) * Y_SCALE)
-        y = np.maximum(np.trunc(np.minimum(d * Y_SCALE, np.float32(2 ** 30))).astype(np.int64), 0)
-        inside = y < ycut
-        a = np.minimum(alpha_q(np.minimum(y, ycut), op), A_MAX)
+        dcut = float(DCUT_L[A])
+        # Columns: any superset of the ellipse (x extent of dL < dcut L, plus 2 px).
+        cdet = ca * cc - cb * cb
+        if not (ca > 0 and cdet > 0):
+            continue
+        rxs = math.ceil(math.sqrt(dcut * cc / cdet)) + 2
+        x0, x1 = max(0, math.floor(uq - rxs)), min(w, math.ceil(uq + rxs) + 1)
+        y0, y1 = max(0, math.floor(vq - r)), min(h, math.ceil(vq + r) + 1)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        dx = (np.arange(x0, x1) + 0.5 - uq)[None, :]
+        dy = (np.arange(y0, y1) + 0.5 - vq)[:, None]
+        d = ca * dx * dx + 2 * cb * dx * dy + cc * dy * dy
+        a = np.rint(np.exp2(float(LOG2A[A]) - np.maximum(d, 0))).astype(np.int64)
         t8 = T8[y0:y1, x0:x1]
-        live = inside & (a > 0) & (t8 > T_STOP)
-        w8 = (a * t8 * 258 + 32768) >> 16
+        live = (a > 0) & (t8 > T_STOP) & (d <= dcut)
+        wq = (a * t8 + 128) >> 8
         Cw = C[y0:y1, x0:x1]
-        add = (rgb8[n][None, None, :] * w8[..., None] + 128) >> 8
+        add = (rgbw[n][None, None, :] * wq[..., None] + 128) >> 8
         Cw[...] = np.where(live[..., None], np.minimum(Cw + add, 255), Cw)
-        T8[y0:y1, x0:x1] = np.where(live, (t8 * (255 - a) + 127) // 255, t8)
+        T8[y0:y1, x0:x1] = np.where(live, t8 - wq, t8)
     C = np.minimum(255, C + (T8[..., None] * np.asarray(bg, np.int64) + 127) // 255)
     r5 = (C[..., 0] * 31 + 127) // 255
     g6 = (C[..., 1] * 63 + 127) // 255

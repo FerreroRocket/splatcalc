@@ -1,0 +1,8 @@
+{
+  "comment": "Plant goldens (assets/plant4900.bin, the stage 10 bench scene): same conventions as cameras.json. A mid view, and a close one that fills the screen (the raster's worst case).",
+  "fov_y": 60.0,
+  "poses": [
+    {"name": "plant_three_q", "yaw": 30,  "pitch": 20, "distance": 1.4},
+    {"name": "plant_close",   "yaw": 160, "pitch": 35, "distance": 0.9}
+  ]
+}

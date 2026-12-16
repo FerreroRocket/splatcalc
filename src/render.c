@@ -8,7 +8,8 @@
 #include <string.h>
 
 #include "budget.h"
-#include "exp_lut.h"
+#include "fpu.h"
+#include "opacity_lut.h"
 #include "platform.h"
 #include "render_internal.h"
 #include "scene_format.h"
@@ -18,11 +19,10 @@
 
 static_assert(sizeof(vis_t) == RENDER_ENTRY_BYTES, "vis_t must be 16 bytes");
 
-vis_t render_table[RENDER_TABLE_MAX];
+vis_t render_table[RENDER_TABLE_MAX] __attribute__((aligned(4)));
 /* Radix ping-pong index arrays. After sorting, render_order[n] is the n-th entry front to back. */
 uint16_t render_order[RENDER_TABLE_MAX];
 static uint16_t idx_tmp[RENDER_TABLE_MAX];
-uint16_t render_exp_cut[256];
 static_assert(sizeof(render_table) == BUDGET_SPLAT_TABLE, "table must match budget.h");
 static_assert(sizeof(render_order) + sizeof(idx_tmp) == BUDGET_SORT_INDEX,
               "index arrays must match budget.h");
@@ -52,7 +52,6 @@ render_scene_status_t render_set_scene(const uint8_t *data, size_t size, size_t 
   splt_header_t h;
   if (expected_size) *expected_size = 0;
   scene = NULL;
-  memcpy(render_exp_cut, EXP_CUT, sizeof(render_exp_cut)); /* flash -> RAM, once */
   if (!data || size == 0) return RENDER_SCENE_MISSING;
   if (size < SPLT_HEADER_BYTES) return RENDER_SCENE_TOO_SMALL;
   splt_read_header(data, &h);
@@ -72,7 +71,7 @@ const char *render_scene_status_text(render_scene_status_t status) {
     case RENDER_SCENE_MISSING: return "no scene data";
     case RENDER_SCENE_TOO_SMALL: return "scene data shorter than header";
     case RENDER_SCENE_BAD_MAGIC: return "bad magic (not a SPLT file)";
-    case RENDER_SCENE_BAD_VERSION: return "unsupported scene version (need 2)";
+    case RENDER_SCENE_BAD_VERSION: return "unsupported scene version (need 3)";
     case RENDER_SCENE_EMPTY: return "scene has no splats";
     case RENDER_SCENE_BAD_SIZE: return "scene size does not match header";
   }
@@ -177,92 +176,104 @@ void render_set_background(uint32_t rgb) {
 
 /* ---- projection ---------------------------------------------------------- */
 
-/* Walks the splats in file order and fills the visible table. Returns the
- * sum of the visible splats' screen-clipped bbox areas. */
-static uint32_t project(const cam_t *c, uint32_t *dropped) {
-  float center[3], hq[3];
+/* Walks the splats in file order and fills the visible table (splatlib
+ * project_device). Everything view-dependent but splat-independent is folded
+ * into a few constants first, so the loop keeps them in FPU registers and
+ * touches no RAM but the record (flash) and the entry it writes. Per splat:
+ * 6-7 aligned flash loads, two divides (1/z, 1/det), one square root (the row
+ * extent), no eigenvalues. */
+static void project(const cam_t *c, uint32_t *dropped) {
+  /* Positions are pos_offset + q * s (q: int16). Working in units of s, the
+   * camera-space point divided by s is X/s = R0.q + o0 with R0 = fx W0 (and
+   * fy W1, W2), so u - w/2 = X/Z, and 1/z = (1/Zs) / s. */
+  const float s = hdr.pos_scale, is = 1.0f / s;
+  float R0[3], R1[3], R2[3], d[3];
   for (int i = 0; i < 3; i++) {
-    center[i] = 0.5f * (hdr.bbox_min[i] + hdr.bbox_max[i]);
-    hq[i] = 0.5f * (hdr.bbox_max[i] - hdr.bbox_min[i]) / (float)SPLT_Q;
+    R0[i] = c->fx * c->W[0][i];
+    R1[i] = c->fy * c->W[1][i];
+    R2[i] = c->W[2][i];
+    d[i] = hdr.pos_offset[i] - c->campos[i];
   }
-  const float cs = hdr.cov_scale;
+  const float o0 = (R0[0] * d[0] + R0[1] * d[1] + R0[2] * d[2]) * is;
+  const float o1 = (R1[0] * d[0] + R1[1] * d[1] + R1[2] * d[2]) * is;
+  const float o2 = (R2[0] * d[0] + R2[1] * d[1] + R2[2] * d[2]) * is;
+  const float near_s = NEAR_Z * is;
+  /* 2D covariance = (1/z^2) P Sigma P^T with P rows R0 - u0 W2, R1 - v0 W2
+   * and Sigma = cov_scale * Sigma16: the scalar is kcs / Zs^2. */
+  const float kcs = hdr.cov_scale * is * is;
+  /* Early cull: the 2D extent is at most sqrt(r3^2 (f^2 + u0^2 + v0^2) / z^2
+   * + dcut DILATE), as P P^T has eigenvalues f^2 and f^2 + u0^2 + v0^2 (fx = fy). */
+  const float f2 = c->fx * c->fx;
+  const float cx = 0.5f * (float)render_w, cy = 0.5f * (float)render_h;
+  const float bx = cx + 1.0f, by = cy + 1.0f;
+  const float x16o = 16.0f * cx + 0.5f, y16o = 16.0f * cy + 0.5f;
   const float zscale = 65535.0f / (c->zmax - c->zmin);
-  const float fw = (float)render_w, fh = (float)render_h;
-  uint32_t area = 0;
+  const float kz1 = s * zscale, kz0 = 0.5f - c->zmin * zscale;
 
-  render_table_len = 0;
-  *dropped = 0;
-  for (unsigned n = 0; n < hdr.count; n++) {
-    splt_splat_t s;
-    splt_read_splat(scene, n, &s);
-    const unsigned icut = render_exp_cut[s.opacity];
-    if (icut == 0) continue;  /* alpha rounds to 0 even at the centre */
-
-    float d[3], t[3];
-    for (int i = 0; i < 3; i++) d[i] = center[i] + (float)s.pos[i] * hq[i] - c->campos[i];
-    for (int r = 0; r < 3; r++) t[r] = c->W[r][0] * d[0] + c->W[r][1] * d[1] + c->W[r][2] * d[2];
-    if (t[2] <= NEAR_Z) continue;
-
-    /* M = J W (2x3), then S2 = M Sigma M^T. */
-    float iz = 1.0f / t[2];
-    float jx = c->fx * iz, jxz = -c->fx * t[0] * iz * iz;
-    float jy = c->fy * iz, jyz = -c->fy * t[1] * iz * iz;
-    float m0[3], m1[3];
-    for (int i = 0; i < 3; i++) {
-      m0[i] = jx * c->W[0][i] + jxz * c->W[2][i];
-      m1[i] = jy * c->W[1][i] + jyz * c->W[2][i];
+  /* Locals, written back once: as globals each update would be a RAM store. */
+  uint32_t len = 0, drop = 0;
+  const unsigned count = hdr.count;
+  for (unsigned n = 0; n < count; n++) {
+    uint32_t w[SPLT_SPLAT_WORDS];
+    splt_read_words(scene, n, w);
+    /* Fetch a few records ahead into the cache (a hint: never faults). */
+    __builtin_prefetch(scene + SPLT_HEADER_BYTES + SPLT_SPLAT_BYTES * (n + 4));
+    const uint32_t A = w[5] & 0xFFu;
+    const float dcut = OPACITY_LUT[A].dcut;
+    if (!(dcut > 0.0f)) continue; /* A <= 1: alpha never reaches the cutoff */
+    const float qx = (float)(int16_t)w[0], qy = (float)(int16_t)(w[0] >> 16),
+                qz = (float)(int16_t)w[1];
+    const float zs = FMA(R2[0], qx, FMA(R2[1], qy, FMA(R2[2], qz, o2)));
+    if (!(zs > near_s)) continue;
+    const float xs = FMA(R0[0], qx, FMA(R0[1], qy, FMA(R0[2], qz, o0)));
+    const float ys = FMA(R1[0], qx, FMA(R1[1], qy, FMA(R1[2], qz, o1)));
+    const float iz = 1.0f / zs;
+    const float u0 = xs * iz, v0 = ys * iz;          /* u - w/2, v - h/2 */
+    const float ex = fabsf(u0) - bx, ey = fabsf(v0) - by; /* > 0: centre off screen */
+    if (ex > 0.0f || ey > 0.0f) {
+      const float r3 = f16_hi(w[5]) * is * iz;
+      const float rb2 = FMA(r3 * r3, FMA(u0, u0, FMA(v0, v0, f2)), dcut * DILATE);
+      if ((ex > 0.0f && ex * ex > rb2) || (ey > 0.0f && ey * ey > rb2)) continue;
+      if (ex > 2000.0f - bx || ey > 2000.0f - by) continue; /* keeps x16, y16 in int16 */
     }
-    float sxx = s.cov[0] * cs, sxy = s.cov[1] * cs, sxz = s.cov[2] * cs;
-    float syy = s.cov[3] * cs, syz = s.cov[4] * cs, szz = s.cov[5] * cs;
-    float v0[3] = {sxx * m0[0] + sxy * m0[1] + sxz * m0[2],   /* Sigma m0 */
-                   sxy * m0[0] + syy * m0[1] + syz * m0[2],
-                   sxz * m0[0] + syz * m0[1] + szz * m0[2]};
-    float v1[3] = {sxx * m1[0] + sxy * m1[1] + sxz * m1[2],   /* Sigma m1 */
-                   sxy * m1[0] + syy * m1[1] + syz * m1[2],
-                   sxz * m1[0] + syz * m1[1] + szz * m1[2]};
-    float a = m0[0] * v0[0] + m0[1] * v0[1] + m0[2] * v0[2] + DILATE;
-    float b = m0[0] * v1[0] + m0[1] * v1[1] + m0[2] * v1[2];
-    float cc = m1[0] * v1[0] + m1[1] * v1[1] + m1[2] * v1[2] + DILATE;
-    float det = a * cc - b * b;
-    if (det <= 0.0f) continue;
 
-    float mid = 0.5f * (a + cc);
-    float lam = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
-    float r;
-    if (icut < EXP_LUT_SIZE) {
-      /* Alpha rounds to 0 for LUT index >= icut, i.e. d >= icut * 9 / 256. */
-      r = fminf(ceilf(sqrtf((float)icut * (9.0f / EXP_LUT_SIZE) * lam)), (float)R_MAX);
-    } else {
-      r = fminf(ceilf(3.0f * sqrtf(lam)), (float)R_MAX);
-    }
-    float u = c->fx * t[0] * iz + 0.5f * fw;
-    float v = c->fy * t[1] * iz + 0.5f * fh;
-    if (u + r < -1.0f || u - r > fw + 1.0f || v + r < -1.0f || v - r > fh + 1.0f) continue;
-
-    int x16 = (int)floorf(u * 16.0f + 0.5f), y16 = (int)floorf(v * 16.0f + 0.5f);
-    float uq = x16 * (1.0f / 16.0f), vq = y16 * (1.0f / 16.0f);
-    int bx = imin(render_w, (int)ceilf(uq + r) + 1) - imax(0, (int)floorf(uq - r));
-    int by = imin(render_h, (int)ceilf(vq + r) + 1) - imax(0, (int)floorf(vq - r));
-    if (bx <= 0 || by <= 0) continue;
-
-    if (render_table_len == RENDER_TABLE_MAX) {
-      (*dropped)++;
+    const float sxx = f16_hi(w[1]), sxy = f16_lo(w[2]), sxz = f16_hi(w[2]);
+    const float syy = f16_lo(w[3]), syz = f16_hi(w[3]), szz = f16_lo(w[4]);
+    const float p0x = FMA(-u0, R2[0], R0[0]), p0y = FMA(-u0, R2[1], R0[1]), p0z = FMA(-u0, R2[2], R0[2]);
+    const float p1x = FMA(-v0, R2[0], R1[0]), p1y = FMA(-v0, R2[1], R1[1]), p1z = FMA(-v0, R2[2], R1[2]);
+    const float q0x = FMA(sxx, p0x, FMA(sxy, p0y, sxz * p0z));      /* Sigma p0 */
+    const float q0y = FMA(sxy, p0x, FMA(syy, p0y, syz * p0z));
+    const float q0z = FMA(sxz, p0x, FMA(syz, p0y, szz * p0z));
+    const float q1x = FMA(sxx, p1x, FMA(sxy, p1y, sxz * p1z));      /* Sigma p1 */
+    const float q1y = FMA(sxy, p1x, FMA(syy, p1y, syz * p1z));
+    const float q1z = FMA(sxz, p1x, FMA(syz, p1y, szz * p1z));
+    const float m = kcs * iz * iz;
+    const float a = FMA(m, FMA(p0x, q0x, FMA(p0y, q0y, p0z * q0z)), DILATE);
+    const float b = m * FMA(p1x, q0x, FMA(p1y, q0y, p1z * q0z));
+    const float cc = FMA(m, FMA(p1x, q1x, FMA(p1y, q1y, p1z * q1z)), DILATE);
+    const float det = FMA(a, cc, -b * b);
+    if (!(det > 0.0f)) continue;
+    /* The ellipse alpha >= 1 spans dcut a in x^2 and dcut c in y^2: its exact box. */
+    if ((ex > 0.0f && ex * ex > dcut * a) || (ey > 0.0f && ey * ey > dcut * cc)) continue;
+    if (len == RENDER_TABLE_MAX) {
+      drop++;
       continue;
     }
-    area += (uint32_t)(bx * by);
-    float kf = floorf((t[2] - c->zmin) * zscale + 0.5f);
-    vis_t *e = &render_table[render_table_len++];
-    e->x16 = (int16_t)x16;
-    e->y16 = (int16_t)y16;
-    e->conic[0] = bf16_encode(cc / det);
-    e->conic[1] = bf16_encode(-b / det);
-    e->conic[2] = bf16_encode(a / det);
-    e->key = (uint16_t)(kf < 0.0f ? 0.0f : kf > 65535.0f ? 65535.0f : kf);
-    e->rgb565 = s.rgb565;
-    e->opacity = s.opacity;
-    e->radius = (uint8_t)r;
+    const int ry = imin(f_ceil_i(__builtin_sqrtf(dcut * cc)), R_MAX);
+    const float il = LOG2E_HALF / det;
+    const int key = f_floor_i(FMA(zs, kz1, kz0));
+    /* The entry as 4 words (the vis_t layout, little-endian): 4 stores, not 10. */
+    const uint32_t y16 = (uint16_t)f_floor_i(FMA(v0, 16.0f, y16o));
+    const uint32_t x16 = (uint16_t)f_floor_i(FMA(u0, 16.0f, x16o));
+    const uint32_t ent[4] = {
+        y16 | (uint32_t)ry << 16 | A << 24,
+        x16 | (w[4] & 0xFFFF0000u), /* rgb565 */
+        bf16_encode(cc * il) | (uint32_t)bf16_encode(-b * il) << 16,
+        bf16_encode(a * il) | (uint32_t)(key < 0 ? 0 : key > 65535 ? 65535 : key) << 16};
+    memcpy(&render_table[len++], ent, sizeof(ent));
   }
-  return area;
+  render_table_len = len;
+  *dropped = drop;
 }
 
 /* Stable LSD radix sort of the keys, 2 x 8 bits, into render_order. Equal
@@ -359,7 +370,7 @@ void render_frame(const render_camera_t *rc, int scale, render_stats_t *stats) {
   uint32_t t0 = platform_ticks();
   cam_t c;
   make_camera(rc, &c);
-  st.bbox_area = project(&c, &st.dropped);
+  project(&c, &st.dropped);
   st.visible = render_table_len;
   uint32_t t1 = platform_ticks();
   sort_table();
@@ -376,5 +387,6 @@ void render_frame(const render_camera_t *rc, int scale, render_stats_t *stats) {
   st.px_saturated = render_diag.px_saturated;
   st.contribs = render_diag.contribs;
   st.px_terminated = render_diag.px_terminated;
+  st.rows = render_diag.rows;
   if (stats) *stats = st;
 }

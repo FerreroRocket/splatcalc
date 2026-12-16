@@ -163,6 +163,8 @@ $(DESK_BIN): $(DESKTOP_SRC) $(wildcard src/*.h src/*.inc) $(CAMERAS_H)
 test: headers desktop
 	$(Q)cmp $(FRAME) $(GOLDEN) && echo "PASS    $(FRAME) matches $(GOLDEN)"
 	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN) --out out
+	$(Q)$(PYTHON) tools/check_render.py --bin $(DESK_BIN) --out out/plant --scene $(PLANT_GOLDEN_SCENE) \
+		--cameras tests/plant_cameras.json --golden tests/golden/plant --gated-only
 	$(Q)$(PYTHON) tools/test_convert.py --bin $(DESK_BIN) --out out/convert_test
 	$(Q)$(PYTHON) tools/test_ply_inputs.py --out out/ply_inputs
 	$(Q)$(PYTHON) tools/test_align.py
@@ -218,6 +220,14 @@ sweep-plant:
 .PHONY: goldens
 goldens:
 	$(Q)$(PYTHON) tools/make_golden.py --scene $(SCENE_BIN) -- $(SCENE_PLY) $(SCENE_ARGS)
+
+# Plant goldens (stage 10): the bench scene through the spec at tests/plant_cameras.json.
+# Regenerate after changing the spec or assets/plant4900.bin.
+PLANT_GOLDEN_SCENE = assets/plant4900.bin
+.PHONY: plant-goldens
+plant-goldens:
+	$(Q)$(PYTHON) tools/make_golden.py --spec-only --scene $(PLANT_GOLDEN_SCENE) \
+		--cameras tests/plant_cameras.json --out tests/golden/plant
 
 .PHONY: clean
 clean:

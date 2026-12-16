@@ -3,8 +3,8 @@
  *
  * The scene is a scene.bin image (docs/FORMAT.md) in read-only memory, at any
  * alignment. On the device that is flash; on the desktop, a static buffer
- * stands in for it. It is never modified or copied (only the 36-byte header
- * and one splat record at a time are read into RAM).
+ * stands in for it. It is never modified or copied (only the 52-byte header
+ * and one splat record at a time are read into registers).
  */
 #ifndef SPLATCALC_RENDER_H
 #define SPLATCALC_RENDER_H
@@ -33,7 +33,7 @@ typedef struct {
   uint32_t px_saturated;  /* of those, skipped because the pixel had already terminated */
   uint32_t contribs;      /* blends with alpha >= 1/255 */
   uint32_t px_terminated; /* render pixels that reached T < 0.02 */
-  uint32_t bbox_area;     /* sum of screen-clipped bbox areas of visible splats */
+  uint32_t rows;          /* row spans the raster set up (non-empty) */
 } render_stats_t;
 
 typedef enum {

@@ -162,11 +162,11 @@ static int render_main(int argc, char *argv[]) {
   render_buffers_t b;
   render_buffers(&b);
   printf("stats visible=%u dropped=%u project_us=%u sort_us=%u raster_us=%u push_us=%u"
-         " overlaps=%u px_evaluated=%u px_saturated=%u contribs=%u px_terminated=%u bbox_area=%u\n",
+         " overlaps=%u px_evaluated=%u px_saturated=%u contribs=%u px_terminated=%u rows=%u\n",
          (unsigned)st.visible, (unsigned)st.dropped, (unsigned)st.us_project,
          (unsigned)st.us_sort, (unsigned)st.us_raster, (unsigned)st.us_push,
          (unsigned)st.overlaps, (unsigned)st.px_evaluated, (unsigned)st.px_saturated,
-         (unsigned)st.contribs, (unsigned)st.px_terminated, (unsigned)st.bbox_area);
+         (unsigned)st.contribs, (unsigned)st.px_terminated, (unsigned)st.rows);
   printf("fit count=%u distance=%.6f\n", (unsigned)render_scene_count(), (double)cam.distance);
   printf("buffers table=%p index=%p strip=%p\n", b.table, b.index, b.strip);
   if (micro) {
@@ -177,6 +177,8 @@ static int render_main(int argc, char *argv[]) {
            " lut_ram=%u.%u lut_flash=%u.%u udiv=%u.%u\n",
            T(mb.alu), T(mb.strip16), T(mb.strip32), T(mb.stack), T(mb.flash), T(mb.lut_ram),
            T(mb.lut_flash), T(mb.udiv));
+    printf("raster ns px=%u.%u row=%u.%u skip=%u.%u row_px=%u.%u\n", T(mb.rast_px), T(mb.rast_row),
+           T(mb.rast_skip), T(mb.rast_row_px));
 #undef T
   }
   return 0;

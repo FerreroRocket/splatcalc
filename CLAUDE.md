@@ -46,8 +46,15 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 - Flash (0x90xxxxxx) is cached for small hot data: a small LUT costs ~13 ns, cold
   streaming ~58 ns. Put small read-only tables in flash, not RAM.
 - ALU: ~1 instruction per cycle at 550 MHz. UDIV: ~37 ns.
-- Display push: ~5.5 ms per frame. Projection: ~6 ms for 3k splats. Radix sort: < 1 ms.
-- Current inner loop (packed-a): 1 load + 1 store, ~47 instructions and ~139 ns per pixel.
+- Display push: ~5.5 ms per frame. Radix sort: < 1 ms. Projection (stage 9, v2 format):
+  ~10 ms for 4900 splats.
+- Inner loop (packed-a, stage 10): 1 load + 1 store, 24 instructions per pixel, no stack
+  traffic (stage 9: ~47). Spans average ~6-13 px, so the per-row setup (one sqrt, two exp2
+  polynomials) matters as much as the pixels; the viewer's microbench screen measures
+  both (`raster ns: px / row / skip`).
+- VFP: `vcvtm/vcvtp/vcvtn` give floor/ceil/rint to int in one instruction, `vcvtb/vcvtt`
+  decode float16; `src/fpu.h` wraps them (with exact C equivalents on the desktop).
+  Use `FMA()` (`__builtin_fmaf`): the desktop then rounds exactly like the device.
 
 ## Layout
 
@@ -55,8 +62,8 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
   (the device UI), `render.c` (projection, sort, frame and camera fit, which follow
   `tools/splatlib.py` exactly), `raster.c` (packed-a, the only device raster; `noinline`),
   `raster_ref.c` (`base`, a desktop-only reference built with `-DSPLATCALC_REFERENCE`,
-  never linked into the device app), `microbench.c`, and `exp_lut.h` (generated:
-  EXP_LUT, EXP_CUT).
+  never linked into the device app), `microbench.c`, `fpu.h` (VFP conversions, exp2
+  polynomials), and `opacity_lut.h` (generated: per-alpha cutoff and log2).
   The packed inner loop is held to one load and one store per pixel (see Hardware facts;
   check with arm-none-eabi-objdump).
 - `tools/`: Python tooling. `splatlib.py` holds the shared code: `render()` is the float
@@ -86,7 +93,8 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
   Then `tools/test_convert.py` converts a synthetic capture and checks the filters, the frame
   and the C render at the fitted camera, and `tools/test_ply_inputs.py` checks PLY variants
   and damage (endianness, ASCII, CRLF, extra fields, SH degree, NaN/inf, outliers, errors).
-- `python3 tools/gen_exp_lut.py`: regenerate `src/exp_lut.h` after changing the LUT in splatlib.
+- `python3 tools/gen_opacity_lut.py`: regenerate `src/opacity_lut.h` after changing the
+  opacity constants in splatlib (DCUT, DCUT_L, LOG2A).
 - Code in RAM is not possible: executing from RAM faults on the device (stage 6).
 - `make run`: install on a USB-connected calculator, with `DEVICE_SCENE` (`assets/plant.bin`)
   as external data. `make` and `make check` link with the same.
