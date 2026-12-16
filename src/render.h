@@ -57,6 +57,10 @@ const char *render_scene_status_text(render_scene_status_t status);
  * when pushed. stats may be NULL. */
 void render_frame(const render_camera_t *cam, int scale, render_stats_t *stats);
 
+/* Background colour (0xRRGGBB, default black), composited where the splats
+ * leave transmittance: C + T * bg, in the strip finalise (not the inner loop). */
+void render_set_background(uint32_t rgb);
+
 /* Splats in the selected scene (0 if none). */
 uint32_t render_scene_count(void);
 

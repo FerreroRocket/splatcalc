@@ -34,8 +34,8 @@ SCENE_BIN  = assets/scene.bin
 # The tests keep using SCENE_BIN, the synthetic test scene.
 DEVICE_SCENE ?= assets/plant.bin
 PLANT_PLY  = assets/Plant.ply
-# Chosen from the stage 8 follow-up sweep (docs/PLAN.md).
-PLANT_ARGS ?= --up -y --importance area --max-splats 4900 --scale-boost 1.2
+# Chosen from the stage 9a sweep (docs/PLAN.md, make sweep-plant): merge, black background.
+PLANT_ARGS ?= --up -y --reduce merge --max-splats 4900 --opacity-merge 1.0
 SCENE_PLY  = assets/test_scene.ply
 # Converter options for the test scene (the goldens are made with the same).
 # It is synthetic, with no floaters: the isolation filter would only take
@@ -62,6 +62,9 @@ budget = $$(( $$(echo $(1) | $(CC_DEVICE) -E -P -include src/budget.h - | tail -
 # ---- Device -------------------------------------------------------------------
 DEV_CFLAGS  = -std=c11 $(EADK_CFLAGS) -I$(GEN_DIR) -O2 -ggdb $(WARN) -MMD -MP
 DEV_CFLAGS += -fno-math-errno -fdata-sections -ffunction-sections
+# Background colour behind the splats, RRGGBB hex (make BG=000000 for black).
+BG ?= 000000
+DEV_CFLAGS += -DSPLATCALC_BG=0x$(BG)
 # Scene reads go through memcpy; never let the compiler turn them into
 # unaligned word loads (the OS might trap them).
 DEV_CFLAGS += -mno-unaligned-access
@@ -101,6 +104,12 @@ $(TARGET_NWA): $(NWA) $(DEV_DIR)/$(APP).elf
 	$(Q)cp $< $@
 	@echo "NWA     $@"
 
+
+# viewer.c bakes in BG: a stamp per value rebuilds it when BG changes.
+BG_STAMP = $(GEN_DIR)/bg-$(BG).stamp
+$(BG_STAMP):
+	$(Q)mkdir -p $(GEN_DIR) && rm -f $(GEN_DIR)/bg-*.stamp && touch $@
+$(DEV_DIR)/viewer.o: $(BG_STAMP)
 
 $(DEV_DIR)/%.o: src/%.c $(CAMERAS_H) | $(DEV_DIR)
 	@echo "CC      $<"
@@ -182,6 +191,13 @@ capture:
 .PHONY: plant
 plant:
 	$(Q)$(PYTHON) tools/convert.py $(PLANT_PLY) $(PLANT_ARGS) -o assets/plant.bin
+
+# Stage 9a comparison: prune vs merge, black vs grey, retrained capped captures
+# (assets/plant_cap*.ply, placeholders until present). About 10 minutes.
+.PHONY: sweep-plant
+sweep-plant:
+	$(Q)$(PYTHON) tools/preview.py $(PLANT_PLY) --up -y --configs tools/sweeps/plant.txt \
+	  --sheet out/plant9a/sheet.png --summary out/plant9a/summary.png
 
 .PHONY: goldens
 goldens:

@@ -294,10 +294,12 @@ def project_float(pos, cov, cam, w=W, h=H):
     return ok, u, v, np.stack([c / det, -b / det, a / det], 1), r
 
 
-def render(pos, cov, color, opacity, order, cam):
+def render(pos, cov, color, opacity, order, cam, parts=False):
     """Ideal float rasteriser, used for the ORIGINAL reference renders.
     Splats are drawn in the given front-to-back order. Returns float RGB (H,W,3)
-    in [0,1] on a black background. The device path is project_device() plus
+    in [0,1] on a black background; with parts=True, (premultiplied colour,
+    final transmittance T) so any background can be composited later
+    (composite()). The device path is project_device() plus
     raster_device() below, which quantise this algorithm:
       t = W (p - campos); skip if t.z <= NEAR
       J = [[fx/z, 0, -fx x/z^2], [0, fy/z, -fy y/z^2]]
@@ -328,7 +330,24 @@ def render(pos, cov, color, opacity, order, cam):
         wgt = np.where(live, alpha * Tw, 0.0)
         img[y0:y1, x0:x1] += wgt[..., None] * color[i]
         T[y0:y1, x0:x1] = np.where(live, Tw * (1 - alpha), Tw)
+    if parts:
+        return img, T
     return np.clip(img, 0, 1)
+
+
+def parse_bg(text):
+    """Background colour: RRGGBB hex (optionally #), "black" or "grey" (808080)."""
+    named = {"black": "000000", "grey": "808080", "gray": "808080", "white": "ffffff"}
+    t = named.get(str(text).lower(), str(text).lstrip("#"))
+    if len(t) != 6:
+        raise ValueError(f"bad background colour {text!r} (want RRGGBB)")
+    v = int(t, 16)
+    return (v >> 16) & 255, (v >> 8) & 255, v & 255
+
+
+def composite(img, T, bg=(0, 0, 0)):
+    """Float premultiplied colour + transmittance over a background, to rgb8."""
+    return to_rgb8(img + T[..., None] * (np.asarray(bg, np.float64) / 255.0))
 
 
 def to_device_rgb8(img):
@@ -376,6 +395,7 @@ def to_rgb8(img):
 #      w8 = (a * T * 258 + 32768) >> 16                (~ a T / 255^2, Q8)
 #      per channel: C = min(255, C + ((c8 * w8 + 128) >> 8))   (c8: RGB565 bit-replicated)
 #      T = (T * (255 - a) + 127) // 255
+#    Background (bg8, black by default): per channel C = min(255, C + (T * bg8 + 127) // 255).
 #    Output: RGB565 with r5 = (R * 31 + 127) // 255, g6 = (G * 63 + 127) // 255, b5 likewise.
 # 5. scale 2: each pixel is pushed as a 2x2 block.
 
@@ -470,7 +490,7 @@ def project_device(scene, cam, w=W, h=H):
     return table, {"visible": len(vis), "dropped": dropped}
 
 
-def raster_device(table, w=W, h=H):
+def raster_device(table, w=W, h=H, bg=(0, 0, 0)):
     """Step 4. Returns the RGB565 frame (h,w) as uint16."""
     C = np.zeros((h, w, 3), np.int64)          # premultiplied colour, 8 bits per channel
     T8 = np.full((h, w), 255, np.int64)
@@ -499,13 +519,14 @@ def raster_device(table, w=W, h=H):
         add = (rgb8[n][None, None, :] * w8[..., None] + 128) >> 8
         Cw[...] = np.where(live[..., None], np.minimum(Cw + add, 255), Cw)
         T8[y0:y1, x0:x1] = np.where(live, (t8 * (255 - a) + 127) // 255, t8)
+    C = np.minimum(255, C + (T8[..., None] * np.asarray(bg, np.int64) + 127) // 255)
     r5 = (C[..., 0] * 31 + 127) // 255
     g6 = (C[..., 1] * 63 + 127) // 255
     b5 = (C[..., 2] * 31 + 127) // 255
     return ((r5 << 11) | (g6 << 5) | b5).astype(np.uint16)
 
 
-def render_quantised(scene, pose, cams, stats=None, scale=1):
+def render_quantised(scene, pose, cams, stats=None, scale=1, bg=(0, 0, 0)):
     """Device path: quantised data, file order + stable depth sort, integer
     blending into RGB565. scale 2 renders at half resolution and pixel-doubles.
     Returns the 320x240 rgb8 image."""
@@ -514,19 +535,21 @@ def render_quantised(scene, pose, cams, stats=None, scale=1):
     table, st = project_device(scene, cam, w, h)
     if stats is not None:
         stats.update(st)
-    img = rgb565_decode(raster_device(table, w, h))
+    img = rgb565_decode(raster_device(table, w, h, bg))
     return img.repeat(scale, axis=0).repeat(scale, axis=1)
 
 
-def render_original(act, pose, cams, bmin, bmax):
-    """Reference path: float parameters, exact per-view depth sort, 8-bit output.
-    Uses the same bbox as the quantised file so the camera matches."""
+def render_original(act, pose, cams, bmin, bmax, parts=False):
+    """Reference path: float parameters, exact per-view depth sort, 8-bit output
+    on black. Uses the same bbox as the quantised file so the camera matches.
+    parts=True returns render()'s (colour, T) for composite()."""
     cam = camera_for(pose, cams, bmin, bmax)
     Wm, campos = cam[0], cam[1]
     depth = (act["pos"] - campos) @ Wm[2]
     order = np.argsort(depth, kind="stable")
     cov = act["cov"] if "cov" in act else covariance(act["scale"], act["quat"])
-    return to_rgb8(render(act["pos"], cov, act["color"], act["opacity"], order, cam))
+    out = render(act["pos"], cov, act["color"], act["opacity"], order, cam, parts=parts)
+    return out if parts else to_rgb8(out)
 
 
 def psnr(a, b):

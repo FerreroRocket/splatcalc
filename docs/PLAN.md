@@ -130,3 +130,36 @@ output, and a commit. See `CLAUDE.md`.
   are clean `error:` messages. Covered by `tools/test_ply_inputs.py` in make test.
 - Next: the device bench on plant.bin; then fill the gaps (larger boosts, opacity
   compensation, or merging neighbours instead of dropping them).
+
+## 9a. Quality without retraining (built, awaiting the device bench)
+- `--reduce merge` (prune stays the default): numpy mini-batch k-means, since there is
+  no sklearn here, on position / crop diagonal plus 0.02 x RGB, into 4900 clusters
+  (median 206 splats each, 35 s for the plant). Then moment matching: w = alpha x
+  sigma1 sigma2, mean, covariance (members' covariance plus spread), colour, and
+  opacity = min(1 - prod(1 - alpha), 0.99) x `--opacity-merge`. Deterministic (seeded).
+- `--bg`: background composited where transmittance remains (C + T x bg), in splatlib's
+  spec and in the C strip finalise. The packed inner loop is untouched. `make BG=RRGGBB`
+  for the device, `--bg` for the desktop binary and preview.py. Default black: the
+  goldens are unchanged.
+- `preview.py --config/--configs`: explicit configurations, other .ply files converted in
+  the reference's frame (`build(frame_from=...)`), placeholders for missing files, and
+  one `--summary` sheet. `make sweep-plant` runs `tools/sweeps/plant.txt`.
+- Plant.ply at 4900 splats, mean PSNR vs the full original over 4 poses (each background
+  against the original on the same background):
+
+  | configuration | black | grey |
+  |---|---|---|
+  | prune (8b: area, x1.2) | 23.57 | 24.44 |
+  | merge, opacity x0.7 | 28.16 | 27.90 |
+  | merge, opacity x0.85 | 28.78 | 28.58 |
+  | merge, opacity x1.0 | **29.26** | 29.07 |
+  | retrained cap4900 / cap10k | placeholders (assets/plant_cap4900.ply, plant_cap10k.ply) | |
+
+  Merge is +5.7 dB, and visibly so: solid leaves and pot instead of speckle. Grey helps
+  prune (its holes are in the bright leaves) but not merge. Merge's remaining gaps are in
+  the dark pot, where grey shows see-through holes that black hides. Device scene:
+  merge, opacity 1.0, black. It is also cheaper to draw: about 230 k pixels evaluated
+  per frame on the desktop, against 396 k for prune.
+- Next: the device bench; the retrained capped captures in the same sweep. Opacity-merge
+  above 1 would only hit the 0.99 clamp, so the next knobs are the cluster count per
+  region and the colour weight.

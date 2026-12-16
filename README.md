@@ -60,6 +60,7 @@ python3 tools/convert.py point_cloud.ply --auto-crop --up -y --scale-boost 1.15 
 | crop (input coordinates) | `--crop X0 Y0 Z0 X1 Y1 Z1` (box), `--crop CX CY CZ R` (sphere), or `--auto-crop [PCT]`: the box holding the central PCT% (default 80) of the opacity-weighted positions per axis, grown by `--crop-pad` (0.15) per side |
 | floaters | `--min-opacity` (0.05); `--max-scale` (0.05: drop splats whose largest sigma exceeds 5% of the crop diagonal); `--min-neighbours` (3, 0 = off): neighbours among the opaque splats in a 3x3x3 block of voxels of `--neighbour-cell` x the crop diagonal (0.01, at least 2 median sigmas) |
 | budget | `--max-splats` (4500, under the 4,960 visible limit) by importance: `--importance area` (default: opacity x σ₁σ₂, the two largest axes, which keeps thin leaves) or `volume` (opacity x σ₁σ₂σ₃). `--select cells` (default) takes them best-first round-robin over voxel cells (diagonal / `--select-cells`, 32); `--select global` is a plain top-K |
+| reduce | `--reduce prune` (default) keeps `--max-splats` of the splats, as in the budget row. `--reduce merge` clusters them instead (mini-batch k-means on position / crop diagonal plus `--merge-colour` (0.02) x RGB, into `--max-splats` clusters), then merges each cluster into one Gaussian by moment matching. The weights are w = opacity x σ₁σ₂, and opacity = min(1 − Π(1 − αᵢ), 0.99) x `--opacity-merge` (1.0) |
 | fill | `--scale-boost` (1.0; 1.0-1.3 enlarges the survivors to fill pruning holes) |
 | bounds | with no crop, splats outside the 0.1-99.9 percentile box (grown by half its size per side) are dropped as far outliers |
 | frame | recentre on the crop, `--up x\|y\|z\|-x\|-y\|-z` (the input axis that points up; COLMAP-based captures are often `-y`) rotated to +y, scaled so the crop half-diagonal is `--size` (4) units |
@@ -78,7 +79,10 @@ its floaters, so their removal counts against the PSNR (the diff column shows
 where).
 
 ```sh
-python3 tools/preview.py point_cloud.ply --auto-crop --up -y --sheet out/preview.png --scene-out out/scene.bin
+python3 tools/preview.py point_cloud.ply --auto-crop --up -y --bg grey --sheet out/preview.png --scene-out out/scene.bin
+# explicit configurations (a file of "LABEL: [other.ply] OPTIONS" lines) and one summary sheet;
+# other .ply files are converted in the main file's frame, and missing ones become placeholders
+make sweep-plant   # tools/sweeps/plant.txt -> out/plant9a/summary.png
 # sweep: one sheet per combination, the same reference renders and cameras, then a ranking
 python3 tools/preview.py assets/Plant.ply --up -y --sheet out/plant/sheet.png \
     --vary importance area volume --vary max-splats 2000 3500 4900 --vary scale-boost 1.0 1.2
@@ -92,8 +96,10 @@ Rows with any non-finite raw field are dropped. `make test` covers these cases
 ## The device scene
 
 The app ships with `assets/plant.bin`: a real capture (`assets/Plant.ply`,
-1,053,563 splats, hand-cropped in SuperSplat, not in git) made with `make plant`
-(`--up -y --importance area --max-splats 4900 --scale-boost 1.2`). `make`,
+1,053,563 splats, hand-cropped in SuperSplat, not in git), merged down to 4900
+Gaussians with `make plant` (`--up -y --reduce merge --max-splats 4900
+--opacity-merge 1.0`), shown on black. `make BG=808080` builds the app with
+another background colour, and the desktop binary and `preview.py` take `--bg`. `make`,
 `make check` and `make run` use `DEVICE_SCENE` (default `assets/plant.bin`).
 The tests keep the synthetic `assets/scene.bin`.
 

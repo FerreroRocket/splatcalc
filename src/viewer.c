@@ -16,6 +16,9 @@
 #define BENCH_POSES  6      /* fitted orbit, yaw steps of 360 / BENCH_POSES */
 #define HOME_YAW     30.0f  /* default camera: this yaw and pitch, distance fitted */
 #define HOME_PITCH   20.0f
+#ifndef SPLATCALC_BG
+#define SPLATCALC_BG 0x000000 /* background, 0xRRGGBB: make BG=808080 */
+#endif
 #define YAW_RATE     90.0f  /* degrees per second */
 #define PITCH_RATE   60.0f
 #define ZOOM_RATE    0.8f   /* distance *= exp(-+ZOOM_RATE * seconds) */
@@ -292,6 +295,7 @@ static void error_screen(render_scene_status_t status, size_t size, size_t expec
 void viewer_run(const uint8_t *scene, size_t size) {
   size_t expected = 0;
   render_scene_status_t status = render_set_scene(scene, size, &expected);
+  render_set_background(SPLATCALC_BG);
   if (status != RENDER_SCENE_OK) {
     error_screen(status, size, expected);
     return;

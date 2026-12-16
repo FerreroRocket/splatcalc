@@ -105,6 +105,24 @@ def main():
     p = psnr(c_img, ref)
     check(p >= args.min_psnr and lit > 0.10,
           f"C vs splatlib at the home view: {p:.2f} dB (min {args.min_psnr}), {100 * lit:.0f}% lit")
+    # --reduce merge on the same capture: k-means clusters merged by moment
+    # matching, then rendered in C on a grey background against splatlib.
+    merge = convert.parse_args(conv_ap, [str(ply), "--auto-crop", "--up", "-y", "--max-splats", "2000",
+                                         "--reduce", "merge", "--opacity-merge", "0.85"])
+    mres = convert.build(merge, log=lambda *a: None, act=res["act"])
+    mscene = parse_scene(mres["blob"])
+    (out / "merge.bin").write_bytes(mres["blob"])
+    check(1900 <= mscene["count"] <= 2000 and mscene["opacity_u8"].max() <= round(0.99 * 0.85 * 255),
+          f"merge: {mscene['count']} clusters of 2000, opacity <= 0.99 x 0.85")
+    check(np.allclose(mres["centre"], res["centre"]) and np.isclose(mres["diag"], res["diag"]),
+          "merge: same crop and frame as prune")
+    run = subprocess.run([args.bin, "--scene", str(out / "merge.bin"), "--out", str(out / "merge.ppm"),
+                          "--bg", "808080", "--cam", str(YAW), str(PITCH), str(dist), str(FOV)],
+                         capture_output=True, text=True, check=True)
+    ref = render_quantised(mscene, {"yaw": YAW, "pitch": PITCH, "distance": dist}, {"fov_y": FOV},
+                           bg=(128, 128, 128))
+    p = psnr(read_ppm(out / "merge.ppm"), ref)
+    check(p >= args.min_psnr, f"merge, grey background: C vs splatlib {p:.2f} dB")
     print(f"{'PASS' if ok else 'FAIL'}    converter + any-scene render")
     return 0 if ok else 1
 

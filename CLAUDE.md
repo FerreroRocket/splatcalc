@@ -81,7 +81,8 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 - `make test`: the desktop build checks `hello.ppm` byte for byte, then `tools/check_render.py`
   renders all poses in C with packed-a at full and half resolution (from a deliberately misaligned
   scene buffer) and needs >= 38 dB against `tests/golden/`. It reports the `base` reference
-  (not gated), checks the C camera fit against splatlib, and prints the raster diagnostics.
+  (not gated), checks the C camera fit and a grey background against splatlib, and prints the
+  raster diagnostics.
   Then `tools/test_convert.py` converts a synthetic capture and checks the filters, the frame
   and the C render at the fitted camera, and `tools/test_ply_inputs.py` checks PLY variants
   and damage (endianness, ASCII, CRLF, extra fields, SH degree, NaN/inf, outliers, errors).
@@ -89,11 +90,17 @@ Measured on the N0120 (bench mode, `src/microbench.c`). Design around these numb
 - Code in RAM is not possible: executing from RAM faults on the device (stage 6).
 - `make run`: install on a USB-connected calculator, with `DEVICE_SCENE` (`assets/plant.bin`)
   as external data. `make` and `make check` link with the same.
-- `make plant`: `assets/Plant.ply` -> `assets/plant.bin` (about 25 s; the .ply is not in git).
+- `make plant`: `assets/Plant.ply` -> `assets/plant.bin` (merge, about 70 s; the .ply is not in git).
+- `make BG=RRGGBB`: background colour baked into the device app (default 000000). The
+  renderer composites it in the strip finalise (C + T x bg), never in the inner loop.
+- `make sweep-plant`: `tools/sweeps/plant.txt` configurations through `preview.py` ->
+  `out/plant9a/summary.png` (about 3 minutes). Drop retrained `assets/plant_cap*.ply` in to fill
+  their placeholder rows.
 - `make headers`: compile the standalone headers on both targets.
 - `make scene` / `make goldens`: Python pipeline (needs numpy; the Makefile adds
   `.pydeps/` to PYTHONPATH when it exists). Run them in that order: `make goldens` re-converts
   the test scene with `SCENE_ARGS` and refuses a scene.bin that does not match.
 - `make capture`: synthetic capture -> converter -> `out/capture_preview.png`.
 - Desktop binary: `--scene F --cam YAW PITCH DIST FOV | --fit YAW PITCH FOV`, `--reference`
-  (base raster), `--scale 2`, `--microbench`.
+  (base raster), `--scale 2`, `--bg RRGGBB`, `--microbench`.
+- No scikit-learn here (numpy only): `convert.minibatch_kmeans` is a numpy MiniBatchKMeans.

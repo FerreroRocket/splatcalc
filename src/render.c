@@ -167,6 +167,14 @@ float render_fit_distance(float yaw_deg, float pitch_deg, float fov_y_deg) {
 
 uint32_t render_scene_count(void) { return scene ? hdr.count : 0; }
 
+/* Background seen through the splats' remaining transmittance (0xRRGGBB). */
+static unsigned bg_r, bg_g, bg_b;
+void render_set_background(uint32_t rgb) {
+  bg_r = (rgb >> 16) & 255u;
+  bg_g = (rgb >> 8) & 255u;
+  bg_b = rgb & 255u;
+}
+
 /* ---- projection ---------------------------------------------------------- */
 
 /* Walks the splats in file order and fills the visible table. Returns the
@@ -318,8 +326,17 @@ static void draw_strip(void *buf, int y0, int h, void *ctx) {
   uint16_t *out = buf;
   for (int i = 0; i < npx; i++) {
     const uint32_t p = pk[i];
-    terminated += (p >> 24) <= T_STOP;
-    const unsigned r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+    const unsigned t8 = p >> 24;
+    terminated += t8 <= T_STOP;
+    unsigned r = (p >> 16) & 255u, g = (p >> 8) & 255u, b = p & 255u;
+    if (bg_r | bg_g | bg_b) { /* C += T * bg, as splatlib raster_device */
+      r += div255(t8 * bg_r + 127u);
+      g += div255(t8 * bg_g + 127u);
+      b += div255(t8 * bg_b + 127u);
+      r = r > 255u ? 255u : r;
+      g = g > 255u ? 255u : g;
+      b = b > 255u ? 255u : b;
+    }
     out[i] = (uint16_t)((to5(r) << 11) | (to6(g) << 5) | to5(b));
   }
   render_diag.px_terminated += terminated;

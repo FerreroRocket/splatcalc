@@ -53,7 +53,12 @@ in file order.
    the floater thresholds.
 4. Floaters: opacity, largest sigma versus the crop diagonal, and isolation
    (neighbours among the opaque splats in a 3x3x3 voxel block).
-5. Budget: importance = opacity · σ₁σ₂ (the two largest axes, `--importance
+5. Budget, `--reduce merge`: mini-batch k-means (numpy; the sklearn MiniBatchKMeans
+   update) on [position / crop diagonal, `--merge-colour` · RGB] into `--max-splats`
+   clusters. Each cluster becomes one Gaussian with weights w = α·σ₁σ₂:
+   μ = Σwμᵢ/W, Σ = Σwᵢ(Σᵢ + (μᵢ−μ)(μᵢ−μ)ᵀ)/W, colour = Σwcᵢ/W, and
+   α = min(1 − Π(1−αᵢ), 0.99) · `--opacity-merge`. Empty clusters are dropped.
+   Budget, `--reduce prune` (default): importance = opacity · σ₁σ₂ (the two largest axes, `--importance
    area`) or opacity · σ₁σ₂σ₃ (`volume`). Selected
    best-first round-robin over voxel cells (default) or as a global top-K.
    File order is kept.
@@ -82,6 +87,8 @@ in file order.
     blended front to back with a saturating add (packed-a). Alpha is
     `op · 2^-y`, a shift plus a quadratic, with y the Q16 Mahalanobis
     distance.
+  - The background (default black) is added at the end: C + (T·bg + 127) / 255
+    per channel, clamped to 255.
   - `scale=2` renders at 160x120 with the focal length halved, then
     pixel-doubles (the interactive path).
 

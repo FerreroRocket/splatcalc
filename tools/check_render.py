@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 
 from gen_exp_lut import render_header
-from splatlib import (H, TABLE_MAX, W, fit_distance, load_cameras, psnr, read_png,
-                      read_ppm, read_scene)
+from splatlib import (H, TABLE_MAX, W, fit_distance, load_cameras, parse_bg, psnr, read_png,
+                      read_ppm, read_scene, render_quantised)
 
 
 # (name, extra desktop flags, gated)
@@ -44,6 +44,25 @@ def run(args, pose, fov, scale, name, flags):
     bufs = next((l for l in lines if l.startswith("buffers ")), "")
     p = psnr(read_ppm(out), read_png(Path(args.golden) / f"{pose['name']}{suffix}.png"))
     return st, p, bufs
+
+
+def check_bg(args, cams, bg="808080"):
+    """--bg: the C renderer vs splatlib (raster_device with bg), one pose, full and half res."""
+    scene = read_scene(args.scene)
+    pose = cams["poses"][0]
+    worst = float("inf")
+    for scale in (1, 2):
+        out = Path(args.out) / f"bg_{scale}.ppm"
+        subprocess.run([args.bin, "--scene", args.scene, "--out", str(out), "--scale", str(scale),
+                        "--bg", bg, "--cam", str(pose["yaw"]), str(pose["pitch"]),
+                        str(pose["distance"]), str(cams.get("fov_y", 60.0))],
+                       capture_output=True, text=True, check=True)
+        ref = render_quantised(scene, pose, cams, scale=scale, bg=parse_bg(bg))
+        worst = min(worst, psnr(read_ppm(out), ref))
+    good = worst >= args.min_psnr
+    print(f"{'PASS' if good else 'FAIL'}    background {bg}: C vs splatlib {worst:.2f} dB "
+          f"on {pose['name']} (full and half res)")
+    return good
 
 
 def check_fit(args, cams):
@@ -123,6 +142,7 @@ def main():
                             us * 1000 / px if px else 0))
 
     ok &= check_fit(args, cams)
+    ok &= check_bg(args, cams)
     print(f"\n{'raster':<10} {'min dB':>7} {'kpx/frame':>10} {'rast ms':>8} {'ns/px':>6}"
           "   (full res, mean over poses)")
     for v, worst, px, ms, ns in summary:

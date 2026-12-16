@@ -10,6 +10,7 @@
  *       render a splat scene and print "stats", "fit" and "buffers" lines.
  *       --fit: distance fitted to the scene bbox (the device's default camera).
  *       --reference: the desktop-only reference raster (base) instead of packed-a.
+ *       --bg RRGGBB: background colour (packed-a only; default black).
  */
 #define _POSIX_C_SOURCE 199309L
 #include <stdio.h>
@@ -121,6 +122,8 @@ static int render_main(int argc, char *argv[]) {
       out_path = argv[++i];
     } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
       scale = atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--bg") && i + 1 < argc) {
+      render_set_background((uint32_t)strtoul(argv[++i], NULL, 16));
     } else if (!strcmp(argv[i], "--reference")) {
       render_use_reference(true);
     } else if (!strcmp(argv[i], "--microbench")) {
@@ -138,7 +141,7 @@ static int render_main(int argc, char *argv[]) {
       fit = true;
     } else {
       die("usage: splatcalc_desktop --scene FILE [--cam YAW PITCH DIST FOV | --fit YAW PITCH FOV]"
-          " [--scale 1|2] [--reference] [--out FILE] [--microbench]");
+          " [--scale 1|2] [--reference] [--bg RRGGBB] [--out FILE] [--microbench]");
     }
   }
   if (!scene_path) die("--scene is required");

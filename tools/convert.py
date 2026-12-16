@@ -6,9 +6,11 @@ Pipeline (see docs/FORMAT.md), printing the splat count before and after each st
   2. crop       --crop box or sphere, or --auto-crop, in INPUT coordinates
   3. floaters   --min-opacity, --max-scale (fraction of the crop diagonal),
                 --min-neighbours (isolated splats, voxel-grid neighbour count)
-  4. budget     keep --max-splats by importance = opacity x projected area
-                (--importance area) or volume, best first in every voxel cell
-                (--select cells) or globally
+  4. budget     --reduce prune: keep --max-splats by importance = opacity x
+                projected area (--importance area) or volume, best first in
+                every voxel cell (--select cells) or globally.
+                --reduce merge: k-means into --max-splats clusters, each merged
+                into one Gaussian by moment matching
   5. boost      --scale-boost enlarges the survivors to fill pruning holes
   6. frame      recentre on the crop, rotate --up to +y, scale to --size
   7. quantise   scene.bin v2
@@ -17,11 +19,13 @@ Usage:
   python3 tools/convert.py input.ply [-o assets/scene.bin] [--max-splats 4500]
       [--crop X0 Y0 Z0 X1 Y1 Z1 | --crop CX CY CZ R | --auto-crop [PCT]]
       [--up -y] [--min-opacity 0.05] [--max-scale 0.05] [--min-neighbours 3]
-      [--select cells|global] [--scale-boost 1.0] [--size 4]
+      [--select cells|global] [--reduce prune|merge] [--opacity-merge 1.0]
+      [--scale-boost 1.0] [--size 4]
 """
 import argparse
 import struct
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -51,9 +55,10 @@ for _name, _rot in UP_ROT.items():
     assert np.allclose(_rot @ _axis, [0, 1, 0]) and np.isclose(np.linalg.det(_rot), 1)
 
 
-def add_args(ap):
+def add_args(ap, input_optional=False):
     """The pipeline options, shared with tools/preview.py."""
-    ap.add_argument("input", help="3DGS .ply (binary little-endian)")
+    ap.add_argument("input", nargs="?" if input_optional else None,
+                    help="3DGS .ply (binary or ASCII)")
     ap.add_argument("--max-splats", type=int, default=4500,
                     help=f"keep this many (default 4500, under the {VISIBLE_LIMIT} visible limit)")
     crop = ap.add_mutually_exclusive_group()
@@ -83,6 +88,16 @@ def add_args(ap):
                          "detail is not all traded for big background splats")
     ap.add_argument("--select-cells", type=float, default=32.0, metavar="N",
                     help="--select cells: cell size = crop diagonal / N")
+    ap.add_argument("--reduce", choices=["prune", "merge"], default="prune",
+                    help="budget: keep --max-splats of the splats (prune), or cluster them "
+                         "into --max-splats clusters and merge each into one Gaussian (merge)")
+    ap.add_argument("--opacity-merge", type=float, default=1.0, metavar="F",
+                    help="merge: scale each merged opacity (1 - prod(1 - alpha), <= 0.99) by F")
+    ap.add_argument("--merge-colour", type=float, default=0.02, metavar="W",
+                    help="merge: k-means features are position / crop diagonal and W x RGB")
+    ap.add_argument("--kmeans-iters", type=int, default=200,
+                    help="merge: mini-batch k-means iterations (batches of 8192)")
+    ap.add_argument("--seed", type=int, default=0, help="merge: k-means seed")
     ap.add_argument("--scale-boost", type=float, default=1.0,
                     help="multiply the kept splats' scales (1.0-1.3 fills pruning holes)")
     ap.add_argument("--size", type=float, default=4.0,
@@ -110,6 +125,8 @@ def check_args(args):
         sys.exit("error: --crop sphere radius must be > 0")
     if args.auto_crop is not None and not 1 <= args.auto_crop <= 100:
         sys.exit("error: --auto-crop PCT must be 1..100")
+    if not 0 < args.opacity_merge <= 1:
+        sys.exit("error: --opacity-merge must be in (0, 1]")
     if not 0.25 <= args.scale_boost <= 4:
         sys.exit("error: --scale-boost must be 0.25..4")
 
@@ -220,13 +237,80 @@ def cell_round_robin(pos, importance, cell):
     return np.lexsort((-importance, rank))
 
 
-def build(args, log=print, act=None):
+def _nearest(X, C, C2):
+    """Index of the nearest centre for each row of X (squared distance via matmul)."""
+    return np.argmin(C2[None, :] - 2.0 * (X @ C.T), axis=1)
+
+
+def minibatch_kmeans(X, k, iters, rng, batch=8192, log=print):
+    """Mini-batch k-means (Sculley 2010; the update sklearn's MiniBatchKMeans
+    uses: each centre moves to the running mean of every sample it has won).
+    Centres that win nothing for 20 iterations are reseeded on random samples.
+    Returns the labels of every row of X (assigned in chunks: X can be 1M rows)."""
+    n = len(X)
+    k = min(k, n)
+    C = X[rng.choice(n, k, replace=False)].copy()
+    counts = np.zeros(k)
+    last_win = np.zeros(k, np.int64)
+    for it in range(iters):
+        b = X[rng.integers(0, n, min(batch, n))]
+        lab = _nearest(b, C, np.einsum("ij,ij->i", C, C))
+        m = np.bincount(lab, minlength=k).astype(np.float64)
+        sums = np.zeros_like(C, dtype=np.float64)
+        np.add.at(sums, lab, b)
+        won = m > 0
+        counts[won] += m[won]
+        C[won] = C[won] + (sums[won] - m[won, None] * C[won]) / counts[won, None]
+        last_win[won] = it
+        dead = np.nonzero(it - last_win >= 20)[0]
+        if len(dead):
+            C[dead] = X[rng.integers(0, n, len(dead))]
+            counts[dead] = 0
+            last_win[dead] = it
+    C2 = np.einsum("ij,ij->i", C, C)
+    labels = np.empty(n, np.int64)
+    for i in range(0, n, 4096):
+        labels[i:i + 4096] = _nearest(X[i:i + 4096], C, C2)
+    return labels
+
+
+_CLUSTERS = {}   # cache: the opacity-merge factor does not change the clustering
+
+
+def merge_clusters(pos, cov, color, alpha, area, labels, opacity_merge):
+    """Moment-matched merge of every cluster into one Gaussian. Weights
+    w = alpha x area; mean = sum w mu / W; covariance = sum w (Sigma + d d^T) / W
+    with d = mu_i - mean; colour = sum w c / W; opacity = min(1 - prod(1 - alpha),
+    0.99) x opacity_merge. Empty clusters are dropped. Returns (pos, cov, color,
+    opacity) per cluster."""
+    k = int(labels.max()) + 1
+    w = alpha * area
+    W = np.bincount(labels, w, k)
+    live = W > 0
+    W = np.where(live, W, 1.0)
+    mean = np.stack([np.bincount(labels, w * pos[:, i], k) for i in range(3)], 1) / W[:, None]
+    col = np.stack([np.bincount(labels, w * color[:, i], k) for i in range(3)], 1) / W[:, None]
+    d = pos - mean[labels]
+    out = np.zeros((k, 3, 3))
+    for i in range(3):
+        for j in range(i, 3):
+            v = np.bincount(labels, w * (cov[:, i, j] + d[:, i] * d[:, j]), k) / W
+            out[:, i, j] = out[:, j, i] = v
+    logt = np.bincount(labels, np.log1p(-np.minimum(alpha, 1 - 1e-7)), k)
+    op = np.minimum(1.0 - np.exp(logt), 0.99) * opacity_merge
+    return mean[live], out[live], col[live], op[live]
+
+
+def build(args, log=print, act=None, frame_from=None):
     """Runs the pipeline. Returns a dict with
       blob      the scene.bin bytes
       kept      indices (into the input .ply) of the splats written, file order
       cropped   indices of every sane splat inside the crop (the "full original")
       frame     frame(pos, cov) maps input positions / covariances to the output frame
-      act       the activated input (pass it back in to skip reloading the .ply)"""
+      act       the activated input (pass it back in to skip reloading the .ply)
+      centre, diag  the crop's centre and diagonal (input units)
+    frame_from: another build()'s result; its centre and diagonal set this
+    build's frame and floater thresholds (to compare captures of one scene)."""
     check_args(args)
     if act is None:
         act = load(args.input, log)
@@ -251,6 +335,9 @@ def build(args, log=print, act=None):
 
     # 2. crop
     inside, centre, diag, desc = crop_region(args, act["pos"][idx], act["opacity"][idx])
+    if frame_from is not None:
+        centre, diag = frame_from["centre"], frame_from["diag"]
+        desc += " (frame from the reference)"
     before = len(idx)
     idx = idx[inside]
     step("crop", before, len(idx), desc)
@@ -285,9 +372,12 @@ def build(args, log=print, act=None):
     if len(idx) == 0:
         sys.exit("error: every splat was filtered out; relax the floater filters")
 
-    # 4. budget: importance = opacity x projected area (the two largest axes)
-    #    or opacity x volume
+    # 4. budget
     before = len(idx)
+    if args.reduce == "merge":
+        return _finish(args, log, act, cropped, centre, diag,
+                       *_merge_budget(args, log, act, idx, centre, diag, step))
+    # prune: importance = opacity x projected area (the two largest axes) or volume
     s = np.sort(act["scale"][idx], axis=1)
     importance = act["opacity"][idx] * s[:, 2] * s[:, 1]
     if args.importance == "volume":
@@ -305,8 +395,38 @@ def build(args, log=print, act=None):
     idx.sort()  # keep the file order stable
     step("budget", before, len(idx), desc)
     kept = idx
+    cov = covariance(act["scale"][kept], act["quat"][kept])
+    return _finish(args, log, act, cropped, centre, diag, kept, act["pos"][kept], cov,
+                   act["color"][kept], act["opacity"][kept])
 
-    # 5-6. boost, frame
+
+def _merge_budget(args, log, act, idx, centre, diag, step):
+    """--reduce merge: (kept=None, pos, cov, color, opacity) of the merged clusters."""
+    t0 = time.time()
+    key = (args.input, idx.tobytes().__hash__(), args.max_splats, args.merge_colour,
+           args.kmeans_iters, args.seed, tuple(np.round(centre, 9)), round(diag, 9))
+    cached = key in _CLUSTERS
+    if not cached:
+        X = np.concatenate([(act["pos"][idx] - centre) / diag,
+                            args.merge_colour * act["color"][idx]], axis=1).astype(np.float32)
+        _CLUSTERS[key] = minibatch_kmeans(X, args.max_splats, args.kmeans_iters,
+                                          np.random.default_rng(args.seed))
+    labels = _CLUSTERS[key]
+    s = np.sort(act["scale"][idx], axis=1)
+    pos, cov, color, op = merge_clusters(
+        act["pos"][idx], covariance(act["scale"][idx], act["quat"][idx]), act["color"][idx],
+        act["opacity"][idx], s[:, 2] * s[:, 1], labels, args.opacity_merge)
+    sizes = np.bincount(labels)
+    sizes = sizes[sizes > 0]
+    step("budget", len(idx), len(pos),
+         f"merge: k-means into {args.max_splats} clusters (colour weight {args.merge_colour:g}"
+         f"{', cached' if cached else f', {time.time() - t0:.0f} s'}), median {np.median(sizes):.0f} "
+         f"splats per cluster, opacity x{args.opacity_merge:g}")
+    return None, pos, cov, color, op
+
+
+def _finish(args, log, act, cropped, centre, diag, kept, pos, cov, color, opacity):
+    """5-7: scale boost, frame, quantise."""
     R = UP_ROT[args.up]
     k = args.size / (diag / 2) if args.size > 0 else 1.0
 
@@ -314,18 +434,20 @@ def build(args, log=print, act=None):
         return k * (pos - centre) @ R.T, k * k * (R @ cov @ R.T)
 
     boost = args.scale_boost
-    pos, cov = frame(act["pos"][kept], covariance(act["scale"][kept] * boost, act["quat"][kept]))
+    pos, cov = frame(pos, cov * boost * boost)
     log(f"{'frame':<14} recentre on {np.round(centre, 4).tolist()}, up {args.up} -> +y, "
         f"scale x{k:.4g}" + (f", scale boost x{boost:g}" if boost != 1 else ""))
 
-    blob, bmin, bmax = quantise(pos, cov, act["color"][kept], act["opacity"][kept])
-    log(f"{'output':<14} {len(kept):>9} splats, {len(blob)} bytes ({len(blob) / 1024:.1f} KiB), "
+    blob, bmin, bmax = quantise(pos, cov, color, opacity)
+    n = len(pos)
+    log(f"{'output':<14} {n:>9} splats, {len(blob)} bytes ({len(blob) / 1024:.1f} KiB), "
         f"bbox {np.round(bmin, 3).tolist()} {np.round(bmax, 3).tolist()}")
-    if len(kept) > VISIBLE_LIMIT:
-        log(f"warning: {len(kept)} splats > {VISIBLE_LIMIT}: views that see them all drop the rest")
+    if n > VISIBLE_LIMIT:
+        log(f"warning: {n} splats > {VISIBLE_LIMIT}: views that see them all drop the rest")
     if len(blob) > MAX_FILE_BYTES:
         sys.exit(f"error: {len(blob)} bytes > {MAX_FILE_BYTES} (2.0 MB); lower --max-splats")
-    return {"blob": blob, "kept": kept, "cropped": cropped, "frame": frame, "act": act}
+    return {"blob": blob, "kept": kept, "cropped": cropped, "frame": frame, "act": act,
+            "centre": centre, "diag": diag}
 
 
 def full_original(res):
